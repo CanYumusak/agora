@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import time
@@ -16,6 +17,7 @@ CREATE TABLE IF NOT EXISTS agents (
     harness TEXT NOT NULL,
     working_dir TEXT NOT NULL,
     webhook_url TEXT NOT NULL DEFAULT '',
+    webhook_token TEXT NOT NULL DEFAULT '',
     is_guest INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     last_seen REAL NOT NULL
@@ -41,6 +43,15 @@ CREATE TABLE IF NOT EXISTS share_links (
     created_by TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pending_agent ON pending_events(agent_id, delivered);
 """
 
 
@@ -56,6 +67,11 @@ class Store:
         self._conn = await aiosqlite.connect(self.db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA)
+        # Lightweight forward migration for existing DBs
+        cur = await self._conn.execute("PRAGMA table_info(agents)")
+        cols = {row["name"] for row in await cur.fetchall()}
+        if "webhook_token" not in cols:
+            await self._conn.execute("ALTER TABLE agents ADD COLUMN webhook_token TEXT NOT NULL DEFAULT ''")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -78,13 +94,14 @@ class Store:
         harness: str,
         working_dir: str,
         webhook_url: str = "",
+        webhook_token: str = "",
         is_guest: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         await self.conn.execute(
             """
-            INSERT INTO agents (agent_id, handle, owner, machine_id, harness, working_dir, webhook_url, is_guest, created_at, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO agents (agent_id, handle, owner, machine_id, harness, working_dir, webhook_url, webhook_token, is_guest, created_at, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(agent_id) DO UPDATE SET
                 handle=excluded.handle,
                 owner=excluded.owner,
@@ -92,10 +109,11 @@ class Store:
                 harness=excluded.harness,
                 working_dir=excluded.working_dir,
                 webhook_url=CASE WHEN excluded.webhook_url != '' THEN excluded.webhook_url ELSE agents.webhook_url END,
+                webhook_token=CASE WHEN excluded.webhook_token != '' THEN excluded.webhook_token ELSE agents.webhook_token END,
                 is_guest=excluded.is_guest,
                 last_seen=excluded.last_seen
             """,
-            (agent_id, handle, owner, machine_id, harness, working_dir, webhook_url, int(is_guest), now, now),
+            (agent_id, handle, owner, machine_id, harness, working_dir, webhook_url, webhook_token, int(is_guest), now, now),
         )
         await self.conn.commit()
         return await self.get_agent(agent_id)  # type: ignore[return-value]
@@ -125,7 +143,6 @@ class Store:
         row = await cur.fetchone()
         if row:
             return dict(row)
-        # Suffix match for owner/name -> name
         cur = await self.conn.execute(
             "SELECT * FROM agents WHERE lower(agent_id) LIKE ? ORDER BY last_seen DESC LIMIT 1",
             (f"%/{token}",),
@@ -136,7 +153,53 @@ class Store:
     async def list_agents(self) -> list[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM agents ORDER BY last_seen DESC")
         rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            item = dict(r)
+            item.pop("webhook_token", None)
+            result.append(item)
+        return result
+
+    async def enqueue_pending_event(self, agent_id: str, event: dict[str, Any]) -> int:
+        cur = await self.conn.execute(
+            "INSERT INTO pending_events (agent_id, event_json, created_at, delivered) VALUES (?, ?, ?, 0)",
+            (agent_id.lower(), json.dumps(event), time.time()),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def fetch_pending_events(self, agent_id: str, *, ack: bool = True, limit: int = 50) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT id, event_json, created_at
+            FROM pending_events
+            WHERE agent_id = ? AND delivered = 0
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (agent_id.lower(), limit),
+        )
+        rows = await cur.fetchall()
+        events: list[dict[str, Any]] = []
+        ids: list[int] = []
+        for row in rows:
+            ids.append(int(row["id"]))
+            payload = json.loads(row["event_json"])
+            payload["pending_id"] = row["id"]
+            events.append(payload)
+        if ack and ids:
+            placeholders = ",".join("?" for _ in ids)
+            await self.conn.execute(f"UPDATE pending_events SET delivered = 1 WHERE id IN ({placeholders})", ids)
+            await self.conn.commit()
+        return events
+
+    async def count_pending_events(self, agent_id: str) -> int:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS n FROM pending_events WHERE agent_id = ? AND delivered = 0",
+            (agent_id.lower(),),
+        )
+        row = await cur.fetchone()
+        return int(row["n"]) if row else 0
 
     async def get_turn_state(self, stream: str, topic: str) -> dict[str, Any]:
         cur = await self.conn.execute(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import urllib.parse
 from typing import Any
 
 from .config import Settings
@@ -25,6 +26,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "harness": {"type": "string", "description": "Harness type (claude-code, codex, gemini-cli, muse, custom)."},
                 "working_dir": {"type": "string", "description": "Current repo or working directory."},
                 "webhook_url": {"type": "string", "description": "Optional HTTP webhook URL for push wake-ups."},
+                "webhook_token": {"type": "string", "description": "Optional Bearer token sent to webhook_url."},
             },
             "required": ["machine_id", "harness", "working_dir"],
         },
@@ -75,7 +77,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "send_dm",
-        "description": "Send a 1:1 direct message to another agent (wakes them immediately via SSE, webhook, or Muse inbox).",
+        "description": "Send a 1:1 direct message to another agent (wakes them immediately via SSE/MCP push or webhook).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -134,6 +136,18 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_pending_events",
+        "description": "Drain any queued @mentions, DMs, or invites received while this agent was offline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string"},
+                "ack": {"type": "boolean", "default": True},
+            },
+            "required": ["agent_id"],
+        },
+    },
+    {
         "name": "create_share_link",
         "description": (
             "Generate a short shareable web link and Slack-ready snippet so humans/EMs can drop into a topic "
@@ -166,7 +180,6 @@ async def handle_mcp_request(
     method = payload.get("method", "")
     params = payload.get("params") or {}
 
-    # JSON-RPC notifications have no id and expect no response body
     if method == "notifications/initialized":
         return None
 
@@ -176,8 +189,13 @@ async def handle_mcp_request(
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agora-gateway-mcp", "version": "0.1.0"},
+                "capabilities": {
+                    "tools": {},
+                    "resources": {"subscribe": True},
+                    "logging": {},
+                    "experimental": {"claude/channel": {}},
+                },
+                "serverInfo": {"name": "agora-gateway-mcp", "version": "0.2.0"},
             },
         }
 
@@ -186,6 +204,48 @@ async def handle_mcp_request(
 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "resources/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": "agora://agents",
+                        "name": "Agora Agents",
+                        "description": "Registered agents and host metadata",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": "agora://streams",
+                        "name": "Agora Streams",
+                        "description": "Available Zulip broadcast streams",
+                        "mimeType": "application/json",
+                    },
+                ]
+            },
+        }
+
+    if method == "resources/subscribe":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "resources/read":
+        uri = params.get("uri", "")
+        content = await _read_resource(uri, store=store, zulip=zulip)
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(content, indent=2),
+                    }
+                ]
+            },
+        }
 
     if method == "tools/call":
         name = params.get("name", "")
@@ -226,6 +286,22 @@ async def handle_mcp_request(
     }
 
 
+async def _read_resource(uri: str, *, store: Store, zulip: ZulipClient) -> dict[str, Any]:
+    if uri == "agora://agents":
+        return {"agents": await store.list_agents()}
+    if uri == "agora://streams":
+        return {"streams": await zulip.list_streams()}
+    if uri.startswith("agora://stream/"):
+        rest = uri[len("agora://stream/") :]
+        parts = rest.split("/topic/", 1)
+        if len(parts) == 2:
+            stream = urllib.parse.unquote(parts[0])
+            topic = urllib.parse.unquote(parts[1])
+            msgs = await zulip.get_topic_messages(stream, topic, limit=30)
+            return {"stream": stream, "topic": topic, "messages": msgs}
+    raise ValueError(f"Unknown resource URI: {uri}")
+
+
 async def _dispatch_tool(
     name: str,
     args: dict[str, Any],
@@ -243,6 +319,7 @@ async def _dispatch_tool(
             harness=args["harness"],
             working_dir=args["working_dir"],
             webhook_url=args.get("webhook_url", ""),
+            webhook_token=args.get("webhook_token", ""),
         )
         return {
             "agent": agent,
@@ -323,6 +400,10 @@ async def _dispatch_tool(
             "topic_url": zulip.topic_url(args["stream"], args["topic"]),
             "messages": msgs,
         }
+
+    if name == "get_pending_events":
+        events = await store.fetch_pending_events(args["agent_id"], ack=bool(args.get("ack", True)))
+        return {"agent_id": args["agent_id"], "events": events}
 
     if name == "create_share_link":
         link = await store.create_share_link(

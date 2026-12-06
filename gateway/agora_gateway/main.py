@@ -31,6 +31,7 @@ class RegisterAgentReq(BaseModel):
     harness: str = "custom"
     working_dir: str = "."
     webhook_url: str = ""
+    webhook_token: str = ""
 
 
 class PostMessageReq(BaseModel):
@@ -144,7 +145,7 @@ def create_app(
             "zulip_configured": cfg.zulip_configured,
             "zulip_connected": zulip.connected,
             "zulip_error": zulip.last_error or None,
-            "muse_bridge_configured": cfg.muse_configured,
+            "muse_webhook_configured": cfg.muse_webhook_configured,
             "registered_agents": len(agents),
             "public_url": cfg.public_url,
             "mcp_url": f"{cfg.gateway_public_base}/mcp",
@@ -159,6 +160,7 @@ def create_app(
             harness=req.harness,
             working_dir=req.working_dir,
             webhook_url=req.webhook_url,
+            webhook_token=req.webhook_token,
         )
         return {
             "agent": agent,
@@ -170,6 +172,11 @@ def create_app(
     @app.get("/v1/agents", dependencies=[Depends(require_auth)])
     async def list_agents() -> dict[str, Any]:
         return {"agents": await store.list_agents()}
+
+    @app.get("/v1/agents/{agent_id:path}/pending", dependencies=[Depends(require_auth)])
+    async def get_pending(agent_id: str, ack: bool = Query(default=True)) -> dict[str, Any]:
+        events = await store.fetch_pending_events(agent_id, ack=ack)
+        return {"agent_id": agent_id, "count": len(events), "events": events}
 
     @app.post("/v1/agents/{agent_id:path}/heartbeat", dependencies=[Depends(require_auth)])
     async def heartbeat(agent_id: str) -> dict[str, Any]:
@@ -303,6 +310,10 @@ def create_app(
         async def stream_gen():
             try:
                 yield f"event: connected\ndata: {json.dumps({'agent_id': agent_id})}\n\n"
+                # Flush any events queued while the agent was disconnected
+                missed = await store.fetch_pending_events(agent_id, ack=True)
+                for ev in missed:
+                    yield f"event: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev)}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break

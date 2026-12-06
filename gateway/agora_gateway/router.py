@@ -19,7 +19,6 @@ log = logging.getLogger("agora.router")
 
 # Matches @muse, @can/claude-mbp, @guest-mbp-4a2f, and Zulip's @**Name** syntax
 MENTION_RE = re.compile(r"@\*\*([^*]+)\*\*|(?<![\w./])@([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,63})")
-AGENT_HEADER_RE = re.compile(r"^\*\*(@[a-zA-Z0-9_./-]+)\*\*")
 
 
 def extract_mentions(text: str) -> list[str]:
@@ -64,12 +63,10 @@ class GatewayRouter:
         self._agent_queues: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         self._topic_queues: dict[tuple[str, str], set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         self._webhook_client: httpx.AsyncClient | None = None
-        # Track recent Zulip message IDs posted via the gateway to avoid duplicate routing
         self._recent_gateway_msg_ids: set[int] = set()
 
     async def start(self) -> None:
         self._webhook_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
-        # Ensure built-in @muse identity is always discoverable in agent directory
         existing_muse = await self.store.get_agent("muse")
         if existing_muse is None:
             await self.store.upsert_agent(
@@ -77,9 +74,10 @@ class GatewayRouter:
                 handle="@muse",
                 owner=self.settings.default_owner,
                 machine_id="rollheiser",
-                harness="muse-bridge",
-                working_dir="~/agent-inbox",
-                webhook_url=self.settings.muse_inbox_url,
+                harness="muse",
+                working_dir="~",
+                webhook_url=self.settings.muse_webhook_url,
+                webhook_token=self.settings.muse_webhook_token,
                 is_guest=False,
             )
 
@@ -132,6 +130,7 @@ class GatewayRouter:
         harness: str = "custom",
         working_dir: str = ".",
         webhook_url: str = "",
+        webhook_token: str = "",
     ) -> dict[str, Any]:
         owner_clean = sanitize_slug(owner or self.settings.default_owner, "owner")
         machine_clean = sanitize_slug(machine_id, "host")
@@ -160,8 +159,10 @@ class GatewayRouter:
             harness=harness,
             working_dir=working_dir,
             webhook_url=webhook_url,
+            webhook_token=webhook_token,
             is_guest=is_guest,
         )
+        record.pop("webhook_token", None)
         return record
 
     def format_agent_message(self, agent: dict[str, Any] | None, agent_id: str, content: str) -> str:
@@ -185,7 +186,6 @@ class GatewayRouter:
         explicit_targets: list[str] | None = None,
         bypass_turn_guard: bool = False,
     ) -> dict[str, Any]:
-        # Guard against agent-to-agent infinite storms
         if not bypass_turn_guard:
             state = await self.store.get_turn_state(stream, topic)
             if state["consecutive_agent_turns"] >= self.settings.max_consecutive_agent_turns:
@@ -252,7 +252,6 @@ class GatewayRouter:
         topic: str,
         content: str,
     ) -> dict[str, Any]:
-        """Posts a human message (e.g. from the /join share UI), resets loop guard, wakes mentioned agents."""
         formatted = f"**{human_name}** *(via Agora Share Link)*\n\n{content}"
         zulip_res = await self.zulip.send_stream_message(stream, topic, formatted)
         msg_id = int(zulip_res.get("id") or 0)
@@ -290,10 +289,8 @@ class GatewayRouter:
         }
 
     async def handle_zulip_message(self, message: dict[str, Any]) -> None:
-        """Called by Zulip's real-time push event queue whenever a message lands in Zulip."""
         msg_id = int(message.get("id") or 0)
         if msg_id and msg_id in self._recent_gateway_msg_ids:
-            # Already fanned out synchronously when posted through the gateway
             self._recent_gateway_msg_ids.discard(msg_id)
             return
 
@@ -308,11 +305,9 @@ class GatewayRouter:
         sender_email = (message.get("sender_email") or "").lower()
         sender_name = message.get("sender_full_name") or sender_email or "human"
 
-        is_gateway_bot = sender_email == self.settings.zulip_bot_email.lower()
-        if is_gateway_bot:
+        if sender_email == self.settings.zulip_bot_email.lower():
             return
 
-        # A human posted directly inside Zulip Web/Mobile -> reset loop guard & signal human priority
         await self.store.record_human_turn(stream, topic, sender_name)
         mentions = extract_mentions(content)
         event = {
@@ -359,28 +354,28 @@ class GatewayRouter:
             if matched and matched["agent_id"] != exclude_agent_id:
                 target_agents[matched["agent_id"]] = matched
 
-        # 3. Push to SSE subscribers
-        delivered_sse: set[str] = set()
+        # 3. Push to active SSE / MCP subscribers
+        delivered_live: set[str] = set()
         for aid in target_agents:
-            for q in list(self._agent_queues.get(aid.lower(), set())):
+            queues = list(self._agent_queues.get(aid.lower(), set()))
+            for q in queues:
                 self._enqueue(q, {**event, "targeted": True})
-                delivered_sse.add(aid)
+                delivered_live.add(aid)
 
-        # Also broadcast human_interrupt / general stream events to subscribed wildcard/active agents
         if notify_all_active:
             for aid, queues in list(self._agent_queues.items()):
                 if exclude_agent_id and aid == exclude_agent_id.lower():
                     continue
-                if aid in delivered_sse:
+                if aid in delivered_live:
                     continue
                 for q in list(queues):
                     self._enqueue(q, {**event, "targeted": False})
 
-        for aid in delivered_sse:
+        for aid in delivered_live:
             deliveries.append({"target": aid, "transport": "sse", "delivered": True})
 
-        # 4. Push to Muse Inbox Bridge if @muse was mentioned (and sender wasn't @muse itself)
-        if mentions_muse and (exclude_agent_id or "").lower() != "muse":
+        # 4. Optional static Muse webhook push (if MUSE_WEBHOOK_URL is configured)
+        if mentions_muse and (exclude_agent_id or "").lower() != "muse" and self.settings.muse_webhook_configured:
             recent = await self.zulip.get_topic_messages(stream, topic, limit=6)
             muse_res = await self.muse.push_event(
                 event_type=event["event_type"],
@@ -392,24 +387,37 @@ class GatewayRouter:
                 context_brief=event.get("context_brief", ""),
                 recent_messages=recent,
             )
-            deliveries.append({"target": "muse", "transport": "muse_inbox", **muse_res})
+            if muse_res.get("delivered"):
+                delivered_live.add("muse")
+            deliveries.append({"target": "muse", "transport": "muse_webhook", **muse_res})
 
-        # 5. Push to registered HTTP webhooks (excluding Muse which uses MuseBridge)
+        # 5. Push to registered per-agent HTTP webhooks
         for aid, agent in target_agents.items():
-            if aid == "muse":
+            if aid == "muse" and self.settings.muse_webhook_configured:
                 continue
             webhook_url = (agent.get("webhook_url") or "").strip()
             if not webhook_url:
                 continue
-            ok = await self._post_webhook(webhook_url, event)
+            ok = await self._post_webhook(webhook_url, event, token=(agent.get("webhook_token") or "").strip())
+            if ok:
+                delivered_live.add(aid)
             deliveries.append({"target": aid, "transport": "webhook", "delivered": ok})
+
+        # 6. Durable pending queue for any targeted agent that was offline / not yet delivered
+        for aid in target_agents:
+            if aid not in delivered_live:
+                pending_id = await self.store.enqueue_pending_event(aid, {**event, "targeted": True})
+                deliveries.append({"target": aid, "transport": "pending_queue", "delivered": False, "pending_id": pending_id})
 
         return deliveries
 
-    async def _post_webhook(self, url: str, payload: dict[str, Any]) -> bool:
+    async def _post_webhook(self, url: str, payload: dict[str, Any], *, token: str = "") -> bool:
         assert self._webhook_client is not None
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         try:
-            resp = await self._webhook_client.post(url, json=payload)
+            resp = await self._webhook_client.post(url, headers=headers, json=payload)
             return 200 <= resp.status_code < 300
         except Exception as exc:
             log.warning("Webhook delivery to %s failed: %s", url, exc)

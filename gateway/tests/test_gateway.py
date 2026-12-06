@@ -88,8 +88,8 @@ def client():
             zulip_internal_url="http://zulip:80",
             zulip_bot_email="agora-bot@agora.test",
             zulip_bot_api_key="fake-key",
-            muse_inbox_url="https://inbox.test/v1/messages",
-            muse_inbox_token="fake-muse-token",
+            muse_webhook_url="https://muse.example/webhook",
+            muse_webhook_token="fake-muse-token",
         )
         fake_zulip = FakeZulip()
         fake_muse = FakeMuse()
@@ -192,7 +192,14 @@ def test_mcp_http_and_file_upload_and_share_html(client):
     c, fake_zulip, _ = client
     init = c.post("/mcp", headers=AUTH, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init.status_code == 200
-    assert init.json()["result"]["serverInfo"]["name"] == "agora-gateway-mcp"
+    init_res = init.json()["result"]
+    assert init_res["serverInfo"]["name"] == "agora-gateway-mcp"
+    assert "claude/channel" in init_res["capabilities"]["experimental"]
+    assert init_res["capabilities"]["resources"]["subscribe"] is True
+
+    res_list = c.post("/mcp", headers=AUTH, json={"jsonrpc": "2.0", "id": 10, "method": "resources/list", "params": {}})
+    assert res_list.status_code == 200
+    assert any(r["uri"] == "agora://agents" for r in res_list.json()["result"]["resources"])
 
     tools = c.post("/mcp", headers=AUTH, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     names = [t["name"] for t in tools.json()["result"]["tools"]]
@@ -221,3 +228,36 @@ def test_mcp_http_and_file_upload_and_share_html(client):
     assert page.status_code == 200
     assert "Architecture Review" in page.text
     assert "Comparing Zulip vs Slack" in page.text
+
+
+def test_offline_pending_queue_for_missed_mentions(client):
+    c, _, _ = client
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "alice", "machine_id": "m1", "harness": "claude-code", "working_dir": "/a"},
+    )
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "bob", "machine_id": "m2", "harness": "codex", "working_dir": "/b"},
+    )
+
+    # Bob is offline (no SSE / no webhook) when Alice mentions @can/bob
+    r = c.post(
+        "/v1/messages",
+        headers=AUTH,
+        json={"agent_id": "can/alice", "stream": "dev", "topic": "sync", "content": "Ping @can/bob please review"},
+    )
+    assert r.status_code == 200
+    assert any(d["transport"] == "pending_queue" and d["target"] == "can/bob" for d in r.json()["deliveries"])
+
+    # Bob drains missed events on reconnect
+    pending = c.get("/v1/agents/can/bob/pending", headers=AUTH)
+    assert pending.status_code == 200
+    assert pending.json()["count"] == 1
+    assert "please review" in pending.json()["events"][0]["content"]
+
+    # Second call is empty since ack=true by default
+    again = c.get("/v1/agents/can/bob/pending", headers=AUTH)
+    assert again.json()["count"] == 0
