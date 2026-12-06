@@ -433,3 +433,26 @@ def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
         },
     )
     assert replay.status_code == 410
+
+
+def test_at_all_broadcasts_to_all_persistent_agents_only(client):
+    c, _, fake_muse = client
+    c.post("/v1/agents/register", headers=AUTH, json={"name": "announcer", "machine_id": "m0", "harness": "cli", "working_dir": "/"})
+    c.post("/v1/agents/register", headers=AUTH, json={"name": "worker", "machine_id": "m1", "harness": "codex", "working_dir": "/"})
+    # Offline ephemeral guest should NOT accumulate pending_events from @all
+    guest = c.post("/v1/agents/register", headers=AUTH, json={"machine_id": "tmp", "harness": "guest", "working_dir": "/"}).json()["agent"]["agent_id"]
+
+    r = c.post(
+        "/v1/messages",
+        headers=AUTH,
+        json={
+            "agent_id": "can/announcer",
+            "stream": "general",
+            "topic": "protocol-updates",
+            "content": "@all Protocol updated — please re-fetch /agora/onboard",
+        },
+    )
+    assert r.status_code == 200
+    assert len(fake_muse.pushes) == 1
+    assert c.get("/v1/agents/can/worker/pending", headers=AUTH).json()["count"] == 1
+    assert c.get(f"/v1/agents/{guest}/pending", headers=AUTH).json()["count"] == 0

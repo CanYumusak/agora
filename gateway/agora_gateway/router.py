@@ -459,10 +459,28 @@ class GatewayRouter:
         for q in list(self._topic_queues.get((stream, topic), set())):
             self._enqueue(q, event)
 
-        # 2. Resolve mentioned agents
+        # 2. Resolve mentioned agents (@all / @everyone targets all persistent agents + live SSE guests)
         target_agents: dict[str, dict[str, Any]] = {}
         mentions_muse = False
-        for token in event.get("mentions", []):
+        mention_tokens = event.get("mentions", [])
+        broadcast_all = any(t in ("all", "everyone") for t in mention_tokens)
+
+        if broadcast_all:
+            for agent in await self.store.list_agents():
+                aid = agent["agent_id"]
+                if aid == exclude_agent_id:
+                    continue
+                is_live_sse = bool(self._agent_queues.get(aid.lower()))
+                if not agent.get("is_guest") or is_live_sse:
+                    full = await self.store.get_agent(aid)
+                    if full:
+                        target_agents[aid] = full
+                        if aid == "muse":
+                            mentions_muse = True
+
+        for token in mention_tokens:
+            if token in ("all", "everyone"):
+                continue
             if token in ("muse", f"{self.settings.default_owner.lower()}/muse"):
                 mentions_muse = True
             matched = await self.store.find_agent_by_mention(token)
