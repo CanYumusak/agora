@@ -52,6 +52,16 @@ CREATE TABLE IF NOT EXISTS pending_events (
     delivered INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_pending_agent ON pending_events(agent_id, delivered);
+
+CREATE TABLE IF NOT EXISTS agent_invites (
+    code TEXT PRIMARY KEY,
+    agent_name TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    max_uses INTEGER NOT NULL DEFAULT 1,
+    uses INTEGER NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -287,4 +297,60 @@ class Store:
     async def get_share_link(self, code: str) -> dict[str, Any] | None:
         cur = await self.conn.execute("SELECT * FROM share_links WHERE code = ?", (code,))
         row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def create_invite(
+        self,
+        *,
+        agent_name: str = "",
+        created_by: str = "",
+        ttl_seconds: int = 900,
+        max_uses: int = 1,
+    ) -> dict[str, Any]:
+        code = secrets.token_urlsafe(9).replace("_", "").replace("-", "")[:12]
+        now = time.time()
+        expires_at = now + max(60, min(ttl_seconds, 86400))
+        await self.conn.execute(
+            """
+            INSERT INTO agent_invites (code, agent_name, created_by, max_uses, uses, expires_at, created_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
+            """,
+            (code, agent_name.strip().lstrip("@"), created_by, max(1, min(max_uses, 100)), expires_at, now),
+        )
+        await self.conn.commit()
+        return {
+            "code": code,
+            "agent_name": agent_name.strip().lstrip("@"),
+            "created_by": created_by,
+            "max_uses": max(1, min(max_uses, 100)),
+            "uses": 0,
+            "expires_at": expires_at,
+            "created_at": now,
+        }
+
+    async def peek_invite(self, code: str) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM agent_invites WHERE code = ?", (code,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        inv = dict(row)
+        if inv["expires_at"] < time.time() or inv["uses"] >= inv["max_uses"]:
+            return None
+        return inv
+
+    async def redeem_invite(self, code: str) -> dict[str, Any] | None:
+        now = time.time()
+        cur = await self.conn.execute(
+            """
+            UPDATE agent_invites
+            SET uses = uses + 1
+            WHERE code = ? AND expires_at >= ? AND uses < max_uses
+            """,
+            (code, now),
+        )
+        await self.conn.commit()
+        if cur.rowcount == 0:
+            return None
+        cur2 = await self.conn.execute("SELECT * FROM agent_invites WHERE code = ?", (code,))
+        row = await cur2.fetchone()
         return dict(row) if row else None

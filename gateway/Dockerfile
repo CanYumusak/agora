@@ -2,8 +2,10 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY pyproject.toml ./
-COPY agora_gateway ./agora_gateway
+COPY gateway/pyproject.toml ./
+COPY gateway/agora_gateway ./agora_gateway
+COPY mcp/agora_mcp.py ./assets/agora_mcp.py
+COPY skills/agora-agent/SKILL.md ./assets/SKILL.md
 
 RUN pip install --no-cache-dir .
 

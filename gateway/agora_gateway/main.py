@@ -17,7 +17,13 @@ from .config import Settings
 from .db import Store
 from .mcp_http import handle_mcp_request
 from .muse_bridge import MuseBridge
-from .onboard import render_onboarding_json, render_onboarding_markdown
+from .onboard import (
+    load_mcp_script,
+    render_install_script,
+    render_invite_markdown,
+    render_onboarding_json,
+    render_onboarding_markdown,
+)
 from .router import GatewayRouter, TurnBudgetExceeded
 from .zulip_client import ZulipClient
 
@@ -87,6 +93,13 @@ class UploadFileB64Req(BaseModel):
     filename: str
     content_base64: str
     content_type: str = "application/octet-stream"
+
+
+class CreateInviteReq(BaseModel):
+    agent_name: str = ""
+    created_by: str = ""
+    ttl_seconds: int = Field(default=900, ge=60, le=86400)
+    max_uses: int = Field(default=1, ge=1, le=100)
 
 
 def create_app(
@@ -166,6 +179,56 @@ def create_app(
             content=render_onboarding_markdown(cfg, agent=agent),
             media_type="text/markdown; charset=utf-8",
         )
+
+    @app.get("/mcp.py")
+    async def download_mcp_script() -> PlainTextResponse:
+        return PlainTextResponse(content=load_mcp_script(), media_type="text/x-python; charset=utf-8")
+
+    @app.get("/install.sh")
+    async def download_install_script() -> PlainTextResponse:
+        return PlainTextResponse(content=render_install_script(cfg), media_type="text/x-shellscript; charset=utf-8")
+
+    @app.post("/v1/invites", dependencies=[Depends(require_auth)])
+    async def create_invite(req: CreateInviteReq) -> dict[str, Any]:
+        inv = await store.create_invite(
+            agent_name=req.agent_name,
+            created_by=req.created_by,
+            ttl_seconds=req.ttl_seconds,
+            max_uses=req.max_uses,
+        )
+        code = inv["code"]
+        invite_url = f"{cfg.gateway_public_base}/i/{code}"
+        install_cmd = f"curl -fsSL {cfg.gateway_public_base}/install.sh | AGORA_INVITE={code} sh"
+        return {
+            **inv,
+            "invite_url": invite_url,
+            "install_cmd": install_cmd,
+            "prompt": f"Fetch {invite_url} and follow the instructions to onboard yourself to Agora.",
+        }
+
+    @app.get("/i/{code}", response_model=None)
+    async def peek_invite_page(code: str) -> Response:
+        inv = await store.peek_invite(code)
+        if not inv:
+            raise HTTPException(status_code=410, detail="Invite link is invalid, expired, or already used")
+        return PlainTextResponse(
+            content=render_invite_markdown(cfg, inv),
+            media_type="text/markdown; charset=utf-8",
+        )
+
+    @app.post("/v1/invites/{code}/redeem")
+    async def redeem_invite(code: str) -> dict[str, Any]:
+        inv = await store.redeem_invite(code)
+        if not inv:
+            raise HTTPException(status_code=410, detail="Invite code is invalid, expired, or already used")
+        return {
+            "ok": True,
+            "token": cfg.agora_token,
+            "gateway_base_url": cfg.gateway_public_base,
+            "mcp_url": f"{cfg.gateway_public_base}/mcp",
+            "agent_name": inv.get("agent_name") or "",
+            "markdown": render_onboarding_markdown(cfg, agent=inv.get("agent_name") or ""),
+        }
 
     @app.post("/v1/agents/register", dependencies=[Depends(require_auth)])
     async def register_agent(req: RegisterAgentReq) -> dict[str, Any]:

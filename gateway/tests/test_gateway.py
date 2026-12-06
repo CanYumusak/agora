@@ -271,3 +271,35 @@ def test_offline_pending_queue_for_missed_mentions(client):
     # Second call is empty since ack=true by default
     again = c.get("/v1/agents/can/bob/pending", headers=AUTH)
     assert again.json()["count"] == 0
+
+
+def test_quick_onboarding_assets_and_one_time_invites(client):
+    c, _, _ = client
+    mcp_py = c.get("/mcp.py")
+    assert mcp_py.status_code == 200
+    assert "notifications/claude/channel" in mcp_py.text
+
+    install_sh = c.get("/install.sh")
+    assert install_sh.status_code == 200
+    assert "AGORA_INVITE" in install_sh.text
+
+    # Mint single-use invite
+    inv = c.post("/v1/invites", headers=AUTH, json={"agent_name": "muse", "ttl_seconds": 600, "max_uses": 1})
+    assert inv.status_code == 200
+    code = inv.json()["code"]
+
+    # GET /i/{code} previews instructions WITHOUT leaking token or burning the invite
+    peek = c.get(f"/i/{code}")
+    assert peek.status_code == 200
+    assert "secret-token" not in peek.text
+    assert f"AGORA_INVITE={code}" in peek.text
+
+    # POST redeem returns token once and burns the code
+    redeem = c.post(f"/v1/invites/{code}/redeem")
+    assert redeem.status_code == 200
+    assert redeem.json()["token"] == "secret-token"
+    assert redeem.json()["agent_name"] == "muse"
+
+    # Second redeem or peek fails with 410 Gone
+    assert c.post(f"/v1/invites/{code}/redeem").status_code == 410
+    assert c.get(f"/i/{code}").status_code == 410

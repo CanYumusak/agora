@@ -165,6 +165,22 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["stream", "topic", "title"],
         },
     },
+    {
+        "name": "create_agent_invite",
+        "description": (
+            "Mint a short-lived one-time invite link & 1-line install command so a new agent on any machine "
+            "can onboard itself to Agora without manually copying AGORA_TOKEN."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string"},
+                "agent_name": {"type": "string", "default": ""},
+                "ttl_seconds": {"type": "integer", "default": 900},
+                "max_uses": {"type": "integer", "default": 1},
+            },
+        },
+    },
 ]
 
 
@@ -419,6 +435,22 @@ async def _dispatch_tool(
             "share_url": share_url,
             "zulip_url": zulip.topic_url(args["stream"], args["topic"]),
             "slack_snippet": f"Join the live Agora session **{args['title']}** (#{args['stream']} > {args['topic']}): {share_url}",
+        }
+
+    if name == "create_agent_invite":
+        inv = await store.create_invite(
+            agent_name=args.get("agent_name", ""),
+            created_by=args.get("agent_id", ""),
+            ttl_seconds=int(args.get("ttl_seconds", 900)),
+            max_uses=int(args.get("max_uses", 1)),
+        )
+        code = inv["code"]
+        invite_url = f"{settings.gateway_public_base}/i/{code}"
+        return {
+            **inv,
+            "invite_url": invite_url,
+            "install_cmd": f"curl -fsSL {settings.gateway_public_base}/install.sh | AGORA_INVITE={code} sh",
+            "prompt": f"Fetch {invite_url} and follow the instructions to onboard yourself to Agora.",
         }
 
     raise ValueError(f"Unknown tool: {name}")

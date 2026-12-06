@@ -113,7 +113,8 @@ services:
 
   gateway:
     build:
-      context: ./gateway
+      context: .
+      dockerfile: gateway/Dockerfile
     restart: unless-stopped
     ports:
       - "127.0.0.1:${GATEWAY_BIND_PORT:-8481}:8000"
