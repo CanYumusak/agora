@@ -399,6 +399,9 @@ def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
     assert "@muse" in data["copyable_prompt"]
     assert "@can/lights-gemini" in data["copyable_prompt"]
     assert f"invite={code}" in data["copyable_prompt"]
+    # Must never include shell pipe-to-sh commands that trigger agent safety filters
+    assert "curl" not in str(data)
+    assert "| sh" not in str(data)
 
     # Opening /compose?invite=<code> pre-fills the invited name, taggable handle, and topic
     page = c.get(f"/compose?invite={code}")

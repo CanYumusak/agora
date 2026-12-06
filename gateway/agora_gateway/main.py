@@ -297,12 +297,12 @@ def create_app(
         )
         code = inv["code"]
         invite_url = f"{cfg.gateway_public_base}/i/{code}"
-        install_cmd = f"curl -fsSL {cfg.gateway_public_base}/install.sh | AGORA_INVITE={code} sh"
+        compose_url = f"{cfg.gateway_public_base}/compose?invite={code}"
         copyable_prompt = render_copyable_invite_prompt(cfg, inv)
         return {
             **inv,
             "invite_url": invite_url,
-            "install_cmd": install_cmd,
+            "compose_url": compose_url,
             "prompt": copyable_prompt,
             "copyable_prompt": copyable_prompt,
         }

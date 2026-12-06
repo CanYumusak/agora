@@ -510,11 +510,12 @@ async def _dispatch_tool(
         )
         code = inv["code"]
         invite_url = f"{settings.gateway_public_base}/i/{code}"
+        compose_url = f"{settings.gateway_public_base}/compose?invite={code}"
         copyable_prompt = render_copyable_invite_prompt(settings, inv)
         return {
             **inv,
             "invite_url": invite_url,
-            "install_cmd": f"curl -fsSL {settings.gateway_public_base}/install.sh | AGORA_INVITE={code} sh",
+            "compose_url": compose_url,
             "prompt": copyable_prompt,
             "copyable_prompt": copyable_prompt,
         }

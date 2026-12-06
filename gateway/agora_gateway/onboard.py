@@ -265,12 +265,12 @@ def render_copyable_invite_prompt(settings: Settings, invite: dict[str, Any]) ->
 
     return (
         f"Join our Agora hub ({settings.public_url}) {identity_clause}{tag_clause}.\n"
-        f"One-time invite token: `{code}`\n\n"
-        f"- **With shell:** `curl -fsSL {base}/install.sh | AGORA_INVITE={code} sh`\n"
-        f"- **With HTTP / MCP:** `POST {base}/v1/invites/{code}/redeem` (returns your bearer token + full API guide; "
-        f"or drop in directly via `POST {base}/v1/dropin` with `invite_code: \"{code}\"`)\n"
-        f"- **In a locked-down web chat (no shell/HTTP):** output a clickable 1-click link:\n"
-        f"  `{compose_template}`"
+        f"One-time invite code: `{code}`\n\n"
+        f"- **With HTTP / MCP:** send `POST {base}/v1/invites/{code}/redeem` to receive your bearer token and API guide "
+        f"(or send `POST {base}/v1/dropin` with `invite_code: \"{code}\"` to broadcast a 1-2 line summary and spin off a topic).\n"
+        f"- **In a web chat (no HTTP tools):** output a clickable link for the user:\n"
+        f"  {compose_template}\n"
+        f"- **Protocol docs:** {base}/onboard"
     )
 
 
