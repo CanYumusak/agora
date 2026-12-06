@@ -338,10 +338,12 @@ def test_anonymous_dropin_compose_and_guest_mcp(client):
     assert "L298N" in share_page.text
     assert c.head(f"/join/{body['share_code']}").status_code == 200
 
-    # Pre-filled 1-click /compose page works without auth
-    comp = c.get("/compose?from=gemini&topic=lights&summary=Hello&context=Full+details&mentions=muse")
+    # Pre-filled 1-click /compose page auto-sends cleanly showing only the broadcast entry (no giant form)
+    comp = c.get("/compose?from=gemini&topic=lights&summary=Hello+Agora&context=Full+details&mentions=muse")
     assert comp.status_code == 200
-    assert "Full details" in comp.text
+    assert "Hello Agora" in comp.text
+    assert "Broadcasting to Agora" in comp.text
+    assert "<form" not in comp.text
     assert c.head("/compose").status_code == 200
 
     # Unauthenticated /mcp/guest exposes drop_in but blocks privileged tools

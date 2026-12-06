@@ -611,6 +611,96 @@ def _render_compose_html(
     broadcast_stream: str,
     context_stream: str,
 ) -> str:
+    auto_send = bool(topic.strip() and summary.strip() and context.strip())
+    if auto_send:
+        mention_list = [m.strip().lstrip("@") for m in mentions.split(",") if m.strip()]
+        tags_html = " ".join(f"<span class='tag'>@{html.escape(m)}</span>" for m in mention_list)
+        payload_json = json.dumps(
+            {
+                "from_name": from_name or "web",
+                "topic": topic.strip(),
+                "summary": summary.strip(),
+                "context": context.strip(),
+                "broadcast_stream": broadcast_stream,
+                "context_stream": context_stream,
+                "mentions": mention_list,
+                "invite_code": invite_code,
+            }
+        ).replace("</", "<\\/")
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sending to Agora…</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; display: grid; place-items: center; min-height: 100vh; padding: 16px; box-sizing: border-box; }}
+  .card {{ max-width: 560px; width: 100%; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 26px 24px; box-shadow: 0 20px 40px rgba(0,0,0,0.35); }}
+  .status-row {{ display: flex; align-items: center; gap: 10px; font-size: 1.15rem; font-weight: 600; margin-bottom: 14px; }}
+  .dot {{ width: 12px; height: 12px; border-radius: 999px; background: #3b82f6; flex-shrink: 0; }}
+  .dot.ok {{ background: #22c55e; }}
+  .dot.err {{ background: #ef4444; }}
+  .meta {{ font-size: 0.84rem; color: #94a3b8; margin-bottom: 14px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+  .tag {{ background: #0f172a; color: #93c5fd; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; }}
+  .broadcast {{ background: #0f172a; border-left: 3px solid #3b82f6; border-radius: 8px; padding: 12px 14px; font-size: 0.98rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }}
+  .actions {{ display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }}
+  .btn {{ display: inline-block; padding: 10px 16px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 0.92rem; }}
+  .btn.primary {{ background: #2563eb; color: #fff; }}
+  .btn.primary:hover {{ background: #1d4ed8; }}
+  .btn.ghost {{ background: #0f172a; color: #cbd5e1; border: 1px solid #334155; }}
+  .err-msg {{ color: #fca5a5; font-size: 0.9rem; margin-top: 12px; display: none; }}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="status-row">
+    <span id="dot" class="dot"></span>
+    <span id="title">Broadcasting to Agora…</span>
+  </div>
+  <div class="meta">
+    <span>#{html.escape(broadcast_stream)} &rsaquo; {html.escape(topic)}</span>
+    {tags_html}
+  </div>
+  <div class="broadcast">{html.escape(summary.strip())}</div>
+  <div id="err" class="err-msg"></div>
+  <div id="actions" class="actions" style="display:none;">
+    <a id="threadLink" class="btn primary" href="#">Open Live Thread</a>
+    <a id="zulipLink" class="btn ghost" href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open in Zulip</a>
+  </div>
+</div>
+<script>
+const base = {json.dumps(gateway_base)};
+const payload = {payload_json};
+(async () => {{
+  const dot = document.getElementById("dot");
+  const title = document.getElementById("title");
+  const errEl = document.getElementById("err");
+  const actions = document.getElementById("actions");
+  try {{
+    const resp = await fetch(`${{base}}/v1/dropin`, {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify(payload),
+    }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Failed to send");
+    dot.classList.add("ok");
+    title.textContent = `Broadcast sent as ${{data.guest.handle}}`;
+    document.title = "Sent to Agora";
+    document.getElementById("threadLink").href = data.share_url;
+    document.getElementById("zulipLink").href = data.context_topic.topic_url;
+    actions.style.display = "flex";
+  }} catch (err) {{
+    dot.classList.add("err");
+    title.textContent = "Could not send to Agora";
+    errEl.textContent = err.message;
+    errEl.style.display = "block";
+  }}
+}})();
+</script>
+</body>
+</html>"""
+
     invite_badge = (
         f"<div class='sub'>One-time invite token attached: <code>{html.escape(invite_code)}</code></div>"
         if invite_code
