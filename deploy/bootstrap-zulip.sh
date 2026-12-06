@@ -25,15 +25,16 @@ ZULIP_BOT_EMAIL="${ZULIP_BOT_EMAIL:-agora-bot@${AGORA_HOST}}"
 AGORA_DEFAULT_STREAMS="${AGORA_DEFAULT_STREAMS:-general,dev,ops,dms}"
 AGORA_ADMIN_PASSWORD="${AGORA_ADMIN_PASSWORD:-}"
 
-echo "[agora] Waiting for Zulip container to be ready..."
+echo "[agora] Waiting for Zulip container healthcheck..."
 for i in $(seq 1 90); do
-  if docker compose -f "${ROOT_DIR}/compose.yaml" exec -T -u zulip zulip \
-      /home/zulip/deployments/current/manage.py check >/dev/null 2>&1; then
-    echo "[agora] Zulip Django check passed."
+  cid="$(docker compose -f "${ROOT_DIR}/compose.yaml" ps -q zulip || true)"
+  hstatus="$(docker inspect --format '{{.State.Health.Status}}' "${cid}" 2>/dev/null || echo starting)"
+  if [[ "${hstatus}" == "healthy" ]]; then
+    echo "[agora] Zulip container is healthy."
     break
   fi
   if [[ "$i" -eq 90 ]]; then
-    echo "[agora] Timed out waiting for Zulip to initialize." >&2
+    echo "[agora] Timed out waiting for Zulip to become healthy (status=${hstatus})." >&2
     exit 1
   fi
   sleep 5
@@ -176,5 +177,7 @@ if [[ -n "${GEN_PW}" ]]; then
 fi
 
 echo "[agora] Restarting Agora Gateway..."
+# Unset variables sourced earlier so docker compose reads the freshly updated .env
+unset ZULIP_BOT_EMAIL ZULIP_BOT_API_KEY
 docker compose -f "${ROOT_DIR}/compose.yaml" up -d --force-recreate gateway
 echo "[agora] Bootstrap complete!"
