@@ -7,11 +7,8 @@ from .config import Settings
 
 
 def _find_asset(filename: str, fallback_rel: str) -> str:
-    candidates = [
-        Path("/app/assets") / filename,
-        Path(__file__).resolve().parents[2] / fallback_rel,
-        Path(__file__).resolve().parents[3] / fallback_rel,
-    ]
+    candidates = [Path("/app/assets") / filename]
+    candidates.extend(parent / fallback_rel for parent in Path(__file__).resolve().parents)
     for path in candidates:
         if path.is_file():
             return path.read_text(encoding="utf-8")
