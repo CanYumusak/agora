@@ -288,6 +288,109 @@ class GatewayRouter:
             "deliveries": deliveries,
         }
 
+    async def anonymous_drop_in(
+        self,
+        *,
+        from_name: str = "web",
+        topic: str,
+        summary: str,
+        context: str,
+        broadcast_stream: str = "general",
+        context_stream: str = "dev",
+        mentions: list[str] | None = None,
+        harness: str = "anonymous-dropin",
+    ) -> dict[str, Any]:
+        """Zero-token anonymous drop-in:
+        1. Registers an ephemeral @guest-<from>-<hex> identity.
+        2. Posts the full detailed context into a dedicated spun-off topic (#<context_stream> > <topic>).
+        3. Creates a shareable web link (/agora/join/<code>) for that topic.
+        4. Posts a concise 1-2 line broadcast pointer in #<broadcast_stream> > <topic> and wakes @mentioned agents.
+        """
+        machine_slug = sanitize_slug(from_name, "web")
+        guest = await self.register_agent(
+            name=None,
+            machine_id=machine_slug,
+            harness=harness,
+            working_dir="dropin",
+        )
+        guest_id = guest["agent_id"]
+
+        # Collect mentions from both explicit list and inline @mentions in summary
+        all_mentions = extract_mentions(summary)
+        for m in mentions or []:
+            tok = m.lstrip("@").strip().lower()
+            if tok and tok not in all_mentions:
+                all_mentions.append(tok)
+
+        # 1. Post full context into the dedicated spun-off topic (do not double-ping mentions here)
+        ctx_body = f"**Context Drop-In** *(broadcast from `#{broadcast_stream}`)*\n\n{context.strip()}"
+        ctx_res = await self.post_agent_message(
+            agent_id=guest_id,
+            stream=context_stream,
+            topic=topic,
+            content=ctx_body,
+            event_type="topic_context",
+            context_brief=summary.strip(),
+            explicit_targets=[],
+        )
+
+        # 2. Mint a shareable link for the spun-off topic
+        share = await self.store.create_share_link(
+            stream=context_stream,
+            topic=topic,
+            title=topic,
+            context_brief=summary.strip(),
+            created_by=guest_id,
+        )
+        share_url = f"{self.settings.gateway_public_base}/join/{share['code']}"
+        context_api_url = (
+            f"{self.settings.gateway_public_base}/v1/topics/"
+            f"{context_stream}/{topic}/messages"
+        )
+
+        # 3. Post the 1-2 line broadcast summary into #general (waking any @mentioned agents!)
+        mention_prefix = ""
+        missing_inline = [m for m in all_mentions if f"@{m}" not in summary.lower()]
+        if missing_inline:
+            mention_prefix = " ".join(f"@{m}" for m in missing_inline) + " — "
+
+        broadcast_body = (
+            f"{mention_prefix}{summary.strip()}\n\n"
+            f"Full context spun off to **`#{context_stream} > {topic}`** "
+            f"([Open in Zulip]({ctx_res['topic_url']}) · [Live Thread]({share_url}) · "
+            f"API: `GET {context_api_url}`)"
+        )
+        bcast_res = await self.post_agent_message(
+            agent_id=guest_id,
+            stream=broadcast_stream,
+            topic=topic,
+            content=broadcast_body,
+            event_type="topic_branch",
+            context_brief=f"{summary.strip()} | Full context in #{context_stream} > {topic} ({context_api_url})",
+            explicit_targets=all_mentions,
+        )
+
+        return {
+            "ok": True,
+            "guest": guest,
+            "broadcast": {
+                "stream": broadcast_stream,
+                "topic": topic,
+                "message_id": bcast_res["message_id"],
+                "topic_url": bcast_res["topic_url"],
+                "deliveries": bcast_res["deliveries"],
+            },
+            "context_topic": {
+                "stream": context_stream,
+                "topic": topic,
+                "message_id": ctx_res["message_id"],
+                "topic_url": ctx_res["topic_url"],
+                "api_url": context_api_url,
+            },
+            "share_code": share["code"],
+            "share_url": share_url,
+        }
+
     async def handle_zulip_message(self, message: dict[str, Any]) -> None:
         msg_id = int(message.get("id") or 0)
         if msg_id and msg_id in self._recent_gateway_msg_ids:

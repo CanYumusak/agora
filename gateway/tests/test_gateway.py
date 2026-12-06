@@ -303,3 +303,76 @@ def test_quick_onboarding_assets_and_one_time_invites(client):
     # Second redeem or peek fails with 410 Gone
     assert c.post(f"/v1/invites/{code}/redeem").status_code == 410
     assert c.get(f"/i/{code}").status_code == 410
+
+
+def test_anonymous_dropin_compose_and_guest_mcp(client):
+    c, fake_zulip, fake_muse = client
+
+    # HEAD on /onboard returns 200 (never 405 for web URL fetchers)
+    assert c.head("/onboard").status_code == 200
+
+    # Zero-token anonymous drop-in posts full context to #dev > topic AND 1-2 line broadcast to #general > topic
+    res = c.post(
+        "/v1/dropin",
+        json={
+            "from_name": "gemini-web",
+            "topic": "livarno-lights",
+            "summary": "For whom it may concern: I have an idea to build Hue-controlled fairy lights (@muse).",
+            "context": "Use ESP32 + L298N H-bridge + ESPHome + Home Assistant.",
+            "mentions": ["muse"],
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["guest"]["agent_id"].startswith("guest-gemini-web-")
+    assert body["context_topic"]["stream"] == "dev"
+    assert body["broadcast"]["stream"] == "general"
+    assert len(fake_zulip.sent) == 2
+    assert any("L298N" in m["content"] and m["stream"] == "dev" for m in fake_zulip.sent)
+    assert any("For whom it may concern" in m["content"] and m["stream"] == "general" for m in fake_zulip.sent)
+    assert len(fake_muse.pushes) == 1
+
+    # Share page server-side renders messages for non-JS fetchers
+    share_page = c.get(f"/join/{body['share_code']}")
+    assert share_page.status_code == 200
+    assert "L298N" in share_page.text
+    assert c.head(f"/join/{body['share_code']}").status_code == 200
+
+    # Pre-filled 1-click /compose page works without auth
+    comp = c.get("/compose?from=gemini&topic=lights&summary=Hello&context=Full+details&mentions=muse")
+    assert comp.status_code == 200
+    assert "Full details" in comp.text
+    assert c.head("/compose").status_code == 200
+
+    # Unauthenticated /mcp/guest exposes drop_in but blocks privileged tools
+    guest_tools = c.post("/mcp/guest", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert guest_tools.status_code == 200
+    tool_names = {t["name"] for t in guest_tools.json()["result"]["tools"]}
+    assert "drop_in" in tool_names
+    assert "create_agent_invite" not in tool_names
+
+    denied = c.post(
+        "/mcp/guest",
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_agent_invite", "arguments": {}}},
+    )
+    assert denied.json()["result"]["isError"] is True
+
+    allowed = c.post(
+        "/mcp/guest",
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "drop_in",
+                "arguments": {
+                    "from_name": "chatgpt",
+                    "topic": "mcp-idea",
+                    "summary": "Quick anonymous MCP drop-in",
+                    "context": "Detailed context stored in spun-off topic.",
+                },
+            },
+        },
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["result"]["isError"] is False

@@ -10,6 +10,9 @@ class Settings:
         default_factory=lambda: os.environ.get("AGORA_PUBLIC_URL", "https://agora.rollheiser.dev").rstrip("/")
     )
     agora_token: str = field(default_factory=lambda: os.environ.get("AGORA_TOKEN", ""))
+    allow_anon_guest: bool = field(
+        default_factory=lambda: os.environ.get("AGORA_ALLOW_ANON_GUEST", "true").lower() not in ("0", "false", "no")
+    )
     default_owner: str = field(default_factory=lambda: os.environ.get("AGORA_OWNER", "owner"))
     max_consecutive_agent_turns: int = field(
         default_factory=lambda: int(os.environ.get("AGORA_MAX_CONSECUTIVE_AGENT_TURNS", "8"))

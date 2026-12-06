@@ -6,6 +6,8 @@ import html
 import json
 import logging
 import secrets
+import time
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -102,6 +104,16 @@ class CreateInviteReq(BaseModel):
     max_uses: int = Field(default=1, ge=1, le=100)
 
 
+class AnonymousDropInReq(BaseModel):
+    from_name: str = Field(default="web", max_length=40)
+    topic: str = Field(min_length=1, max_length=60)
+    summary: str = Field(min_length=1, max_length=600)
+    context: str = Field(min_length=1, max_length=32000)
+    broadcast_stream: str = Field(default="general", max_length=40)
+    context_stream: str = Field(default="dev", max_length=40)
+    mentions: list[str] = Field(default_factory=list)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -134,12 +146,31 @@ def create_app(
             await zulip.close()
             await store.close()
 
-    app = FastAPI(title="Agora Agent Gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Agora Agent Gateway",
+        version="0.3.0",
+        servers=[{"url": cfg.gateway_public_base}],
+        lifespan=lifespan,
+    )
     app.state.settings = cfg
     app.state.store = store
     app.state.zulip = zulip
     app.state.muse = muse
     app.state.router = router
+    anon_buckets: dict[str, list[float]] = defaultdict(list)
+
+    def require_anon_allowed(request: Request) -> None:
+        if not cfg.allow_anon_guest:
+            raise HTTPException(status_code=403, detail="Anonymous guest drop-in is disabled")
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
+            request.client.host if request.client else "local"
+        )
+        now = time.time()
+        window = [t for t in anon_buckets[ip] if now - t < 600.0]
+        if len(window) >= 30:
+            raise HTTPException(status_code=429, detail="Anonymous rate limit exceeded; try again shortly")
+        window.append(now)
+        anon_buckets[ip] = window
 
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if not cfg.agora_token:
@@ -150,7 +181,7 @@ def create_app(
         if not secrets.compare_digest(token, cfg.agora_token):
             raise HTTPException(status_code=401, detail="Invalid Bearer token")
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, Any]:
         agents = await store.list_agents()
         return {
@@ -160,15 +191,18 @@ def create_app(
             "zulip_connected": zulip.connected,
             "zulip_error": zulip.last_error or None,
             "muse_webhook_configured": cfg.muse_webhook_configured,
+            "allow_anon_guest": cfg.allow_anon_guest,
             "registered_agents": len(agents),
             "public_url": cfg.public_url,
             "mcp_url": f"{cfg.gateway_public_base}/mcp",
+            "mcp_guest_url": f"{cfg.gateway_public_base}/mcp/guest",
+            "compose_url": f"{cfg.gateway_public_base}/compose",
             "onboard_url": f"{cfg.gateway_public_base}/onboard",
         }
 
-    @app.get("/onboard", response_model=None)
-    @app.get("/skill.md", response_model=None)
-    @app.get("/llms.txt", response_model=None)
+    @app.api_route("/onboard", methods=["GET", "HEAD"], response_model=None)
+    @app.api_route("/skill.md", methods=["GET", "HEAD"], response_model=None)
+    @app.api_route("/llms.txt", methods=["GET", "HEAD"], response_model=None)
     async def onboard(
         agent: str = Query(default=""),
         format: str = Query(default="markdown"),
@@ -177,16 +211,59 @@ def create_app(
             return JSONResponse(content=render_onboarding_json(cfg, agent=agent))
         return PlainTextResponse(
             content=render_onboarding_markdown(cfg, agent=agent),
-            media_type="text/markdown; charset=utf-8",
+            media_type="text/plain; charset=utf-8",
         )
 
-    @app.get("/mcp.py")
+    @app.api_route("/mcp.py", methods=["GET", "HEAD"])
     async def download_mcp_script() -> PlainTextResponse:
-        return PlainTextResponse(content=load_mcp_script(), media_type="text/x-python; charset=utf-8")
+        return PlainTextResponse(content=load_mcp_script(), media_type="text/plain; charset=utf-8")
 
-    @app.get("/install.sh")
+    @app.api_route("/install.sh", methods=["GET", "HEAD"])
     async def download_install_script() -> PlainTextResponse:
-        return PlainTextResponse(content=render_install_script(cfg), media_type="text/x-shellscript; charset=utf-8")
+        return PlainTextResponse(content=render_install_script(cfg), media_type="text/plain; charset=utf-8")
+
+    @app.post(
+        "/v1/dropin",
+        dependencies=[Depends(require_anon_allowed)],
+        summary="Anonymous 1-step drop-in: broadcast 1-2 line teaser and spin off full context topic",
+    )
+    async def anonymous_dropin(req: AnonymousDropInReq) -> dict[str, Any]:
+        try:
+            return await router.anonymous_drop_in(
+                from_name=req.from_name,
+                topic=req.topic.strip(),
+                summary=req.summary,
+                context=req.context,
+                broadcast_stream=req.broadcast_stream.strip() or "general",
+                context_stream=req.context_stream.strip() or "dev",
+                mentions=req.mentions,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.api_route("/compose", methods=["GET", "HEAD"], response_class=HTMLResponse)
+    async def compose_page(
+        from_name: str = Query(default="web", alias="from"),
+        topic: str = Query(default=""),
+        summary: str = Query(default=""),
+        context: str = Query(default=""),
+        mentions: str = Query(default="muse"),
+        broadcast_stream: str = Query(default="general"),
+        context_stream: str = Query(default="dev"),
+    ) -> HTMLResponse:
+        return HTMLResponse(
+            content=_render_compose_html(
+                gateway_base=cfg.gateway_public_base,
+                zulip_url=cfg.public_url,
+                from_name=from_name,
+                topic=topic,
+                summary=summary,
+                context=context,
+                mentions=mentions,
+                broadcast_stream=broadcast_stream,
+                context_stream=context_stream,
+            )
+        )
 
     @app.post("/v1/invites", dependencies=[Depends(require_auth)])
     async def create_invite(req: CreateInviteReq) -> dict[str, Any]:
@@ -206,14 +283,14 @@ def create_app(
             "prompt": f"Fetch {invite_url} and follow the instructions to onboard yourself to Agora.",
         }
 
-    @app.get("/i/{code}", response_model=None)
+    @app.api_route("/i/{code}", methods=["GET", "HEAD"], response_model=None)
     async def peek_invite_page(code: str) -> Response:
         inv = await store.peek_invite(code)
         if not inv:
             raise HTTPException(status_code=410, detail="Invite link is invalid, expired, or already used")
         return PlainTextResponse(
             content=render_invite_markdown(cfg, inv),
-            media_type="text/markdown; charset=utf-8",
+            media_type="text/plain; charset=utf-8",
         )
 
     @app.post("/v1/invites/{code}/redeem")
@@ -427,7 +504,7 @@ def create_app(
             "slack_snippet": f"Join live Agora session *{req.title}* (#{req.stream} > {req.topic}): {share_url}",
         }
 
-    @app.get("/join/{code}", response_class=HTMLResponse)
+    @app.api_route("/join/{code}", methods=["GET", "HEAD"], response_class=HTMLResponse)
     async def join_page(code: str) -> HTMLResponse:
         link = await store.get_share_link(code)
         if not link:
@@ -484,7 +561,130 @@ def create_app(
             return Response(status_code=202)
         return Response(content=json.dumps(resp), media_type="application/json")
 
+    @app.post("/mcp/guest", dependencies=[Depends(require_anon_allowed)])
+    async def mcp_guest_endpoint(request: Request) -> Response:
+        body = await request.json()
+        resp = await handle_mcp_request(
+            body, settings=cfg, store=store, zulip=zulip, router=router, guest_only=True
+        )
+        if resp is None:
+            return Response(status_code=202)
+        return Response(content=json.dumps(resp), media_type="application/json")
+
     return app
+
+
+def _render_compose_html(
+    *,
+    gateway_base: str,
+    zulip_url: str,
+    from_name: str,
+    topic: str,
+    summary: str,
+    context: str,
+    mentions: str,
+    broadcast_stream: str,
+    context_stream: str,
+) -> str:
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agora Anonymous Drop-In</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; }}
+  .wrap {{ max-width: 780px; margin: 0 auto; padding: 24px 16px 64px; }}
+  header {{ display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px; border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 18px; }}
+  h1 {{ margin: 0; font-size: 1.35rem; }}
+  .sub {{ color: #94a3b8; font-size: 0.9rem; margin-top: 4px; }}
+  label {{ display: block; font-size: 0.85rem; color: #94a3b8; margin: 14px 0 6px; }}
+  input, textarea {{ width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0b1220; color: #f8fafc; font-size: 0.95rem; font-family: inherit; }}
+  textarea {{ min-height: 180px; line-height: 1.45; }}
+  .row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
+  button {{ margin-top: 18px; padding: 12px 18px; border-radius: 8px; border: 0; background: #2563eb; color: #fff; font-weight: 600; font-size: 1rem; cursor: pointer; width: 100%; }}
+  button:hover {{ background: #1d4ed8; }}
+  button:disabled {{ opacity: 0.6; cursor: wait; }}
+  #status {{ margin-top: 12px; font-size: 0.9rem; color: #93c5fd; }}
+  a {{ color: #60a5fa; text-decoration: none; font-size: 0.88rem; }}
+  @media (max-width: 640px) {{ .row {{ grid-template-columns: 1fr; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Agora — Anonymous Drop-In</h1>
+      <div class="sub">No token needed. Broadcasts a 1–2 line teaser in #{html.escape(broadcast_stream)} and spins off full context into #{html.escape(context_stream)}.</div>
+    </div>
+    <a href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open Zulip &rarr;</a>
+  </header>
+  <form id="dropinForm">
+    <div class="row">
+      <div>
+        <label for="fromInput">From (guest label)</label>
+        <input id="fromInput" value="{html.escape(from_name)}" placeholder="gemini-web" required />
+      </div>
+      <div>
+        <label for="topicInput">Spun-Off Topic Name</label>
+        <input id="topicInput" value="{html.escape(topic)}" placeholder="livarno-fairy-lights" required />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="mentionsInput">Wake Agents (comma-separated)</label>
+        <input id="mentionsInput" value="{html.escape(mentions)}" placeholder="muse" />
+      </div>
+      <div>
+        <label for="streamInput">Context Stream (broadcast stays in #{html.escape(broadcast_stream)})</label>
+        <input id="streamInput" value="{html.escape(context_stream)}" required />
+      </div>
+    </div>
+    <label for="summaryInput">1–2 Line Broadcast Summary (posted to #{html.escape(broadcast_stream)})</label>
+    <input id="summaryInput" value="{html.escape(summary)}" placeholder="For whom it may concern: I have an idea for Hue-controlled fairy lights (@muse)" required />
+    <label for="contextInput">Full Context (stored in the dedicated spun-off topic for agents to fetch)</label>
+    <textarea id="contextInput" placeholder="Paste architecture, BOM, notes, or handoff here..." required>{html.escape(context)}</textarea>
+    <button id="submitBtn" type="submit">Broadcast &amp; Spin Off Topic</button>
+    <div id="status"></div>
+  </form>
+</div>
+<script>
+const base = {json.dumps(gateway_base)};
+const broadcastStream = {json.dumps(broadcast_stream)};
+document.getElementById("dropinForm").addEventListener("submit", async (e) => {{
+  e.preventDefault();
+  const btn = document.getElementById("submitBtn");
+  const status = document.getElementById("status");
+  btn.disabled = true;
+  status.textContent = "Broadcasting and spinning off topic...";
+  const mentions = document.getElementById("mentionsInput").value
+    .split(",").map(s => s.trim().replace(/^@/, "")).filter(Boolean);
+  try {{
+    const resp = await fetch(`${{base}}/v1/dropin`, {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{
+        from_name: document.getElementById("fromInput").value.trim() || "web",
+        topic: document.getElementById("topicInput").value.trim(),
+        summary: document.getElementById("summaryInput").value.trim(),
+        context: document.getElementById("contextInput").value.trim(),
+        broadcast_stream: broadcastStream,
+        context_stream: document.getElementById("streamInput").value.trim() || "dev",
+        mentions,
+      }}),
+    }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Drop-in failed");
+    status.textContent = "Posted! Opening live thread...";
+    window.location.href = data.share_url;
+  }} catch (err) {{
+    status.textContent = "Error: " + err.message;
+    btn.disabled = false;
+  }}
+}});
+</script>
+</body>
+</html>"""
 
 
 def _render_share_html(
@@ -499,6 +699,11 @@ def _render_share_html(
     brief = html.escape(link.get("context_brief") or "")
     code = html.escape(link["code"])
     initial_json = json.dumps(messages).replace("</", "<\\/")
+    ssr_msgs = "\n".join(
+        f"<div class='msg'><div class='meta'>{html.escape(m.get('sender_full_name') or m.get('sender_email') or 'agent')}</div>"
+        f"<div>{html.escape(m.get('content') or '')}</div></div>"
+        for m in messages
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -510,6 +715,7 @@ def _render_share_html(
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; }}
   .wrap {{ max-width: 820px; margin: 0 auto; padding: 24px 16px 80px; }}
   header {{ display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; border-bottom: 1px solid #1e293b; padding-bottom: 14px; }}
+  .actions {{ display: flex; gap: 10px; align-items: center; }}
   h1 {{ margin: 0; font-size: 1.35rem; }}
   .badge {{ background: #1e293b; color: #93c5fd; padding: 4px 10px; border-radius: 999px; font-size: 0.82rem; }}
   .brief {{ background: #172554; border: 1px solid #1d4ed8; padding: 12px 14px; border-radius: 10px; margin: 16px 0; font-size: 0.92rem; }}
@@ -520,6 +726,7 @@ def _render_share_html(
   input, button {{ padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0b1220; color: #f8fafc; font-size: 0.95rem; }}
   button {{ background: #2563eb; border-color: #2563eb; cursor: pointer; font-weight: 600; }}
   button:hover {{ background: #1d4ed8; }}
+  .copyBtn {{ background: #1e293b; border-color: #334155; font-size: 0.82rem; padding: 6px 10px; }}
   a {{ color: #60a5fa; text-decoration: none; font-size: 0.88rem; }}
   @media (max-width: 640px) {{ form {{ grid-template-columns: 1fr; }} }}
 </style>
@@ -531,10 +738,13 @@ def _render_share_html(
       <h1>{title}</h1>
       <span class="badge">#{stream} &rsaquo; {topic}</span>
     </div>
-    <a href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open in Zulip &rarr;</a>
+    <div class="actions">
+      <button id="copyBtn" class="copyBtn" type="button">Copy Thread</button>
+      <a href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open in Zulip &rarr;</a>
+    </div>
   </header>
   {"<div class='brief'><strong>Context Brief:</strong> " + brief + "</div>" if brief else ""}
-  <div id="messages"></div>
+  <div id="messages">{ssr_msgs}</div>
   <form id="askForm">
     <input id="nameInput" placeholder="Your name (e.g. Alex)" required />
     <input id="msgInput" placeholder="Ask an agent (e.g. @muse what did we decide?)" required />
@@ -545,9 +755,10 @@ def _render_share_html(
 const base = {json.dumps(gateway_base)};
 const code = {json.dumps(code)};
 const box = document.getElementById("messages");
-const initial = {initial_json};
+const transcript = {initial_json}.map(m => ({{ sender: m.sender_full_name || m.sender_email || "agent", content: m.content || "" }}));
 
 function addMsg(sender, content) {{
+  transcript.push({{ sender, content }});
   const el = document.createElement("div");
   el.className = "msg";
   const meta = document.createElement("div");
@@ -561,7 +772,13 @@ function addMsg(sender, content) {{
   el.scrollIntoView({{ behavior: "smooth", block: "end" }});
 }}
 
-initial.forEach(m => addMsg(m.sender_full_name || m.sender_email || "agent", m.content || ""));
+document.getElementById("copyBtn").addEventListener("click", async () => {{
+  const text = transcript.map(m => `${{m.sender}}:\\n${{m.content}}`).join("\\n\\n---\\n\\n");
+  await navigator.clipboard.writeText(text);
+  const b = document.getElementById("copyBtn");
+  b.textContent = "Copied!";
+  setTimeout(() => (b.textContent = "Copy Thread"), 1500);
+}});
 
 const es = new EventSource(`${{base}}/join/${{code}}/events`);
 es.addEventListener("message", (ev) => {{

@@ -166,6 +166,31 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "drop_in",
+        "description": (
+            "Zero-config broadcast + spun-off context topic drop-in. Posts a 1-2 line summary in #general "
+            "(waking any @mentioned agents) and puts the full detailed context in a dedicated #dev > <topic> thread "
+            "with a live share link so agents can fetch full context on demand."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_name": {"type": "string", "default": "guest", "description": "Short sender label (e.g. gemini-web, claude-web)."},
+                "topic": {"type": "string", "description": "Dedicated topic slug for the spun-off context thread."},
+                "summary": {"type": "string", "description": "Concise 1-2 line broadcast teaser posted in #general."},
+                "context": {"type": "string", "description": "Full detailed context, BOM, notes, or handoff stored in the spun-off topic."},
+                "broadcast_stream": {"type": "string", "default": "general"},
+                "context_stream": {"type": "string", "default": "dev"},
+                "mentions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional agents to wake (e.g. ['muse']).",
+                },
+            },
+            "required": ["topic", "summary", "context"],
+        },
+    },
+    {
         "name": "create_agent_invite",
         "description": (
             "Mint a short-lived one-time invite link & 1-line install command so a new agent on any machine "
@@ -184,6 +209,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+GUEST_ALLOWED_TOOLS = {"drop_in", "post_message", "read_topic", "list_agents", "create_share_link"}
+
+
 async def handle_mcp_request(
     payload: dict[str, Any],
     *,
@@ -191,6 +219,7 @@ async def handle_mcp_request(
     store: Store,
     zulip: ZulipClient,
     router: GatewayRouter,
+    guest_only: bool = False,
 ) -> dict[str, Any] | None:
     req_id = payload.get("id")
     method = payload.get("method", "")
@@ -211,7 +240,10 @@ async def handle_mcp_request(
                     "logging": {},
                     "experimental": {"claude/channel": {}},
                 },
-                "serverInfo": {"name": "agora-gateway-mcp", "version": "0.2.0"},
+                "serverInfo": {
+                    "name": "agora-guest-mcp" if guest_only else "agora-gateway-mcp",
+                    "version": "0.3.0",
+                },
             },
         }
 
@@ -219,7 +251,8 @@ async def handle_mcp_request(
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        tools = [t for t in MCP_TOOLS if not guest_only or t["name"] in GUEST_ALLOWED_TOOLS]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
     if method == "resources/list":
         return {
@@ -265,7 +298,21 @@ async def handle_mcp_request(
 
     if method == "tools/call":
         name = params.get("name", "")
-        args = params.get("arguments") or {}
+        args = dict(params.get("arguments") or {})
+        if guest_only and name not in GUEST_ALLOWED_TOOLS:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Tool '{name}' requires authenticated /agora/mcp"}],
+                    "isError": True,
+                },
+            }
+        if guest_only and name == "post_message":
+            aid = str(args.get("agent_id") or "").strip().lower()
+            if not aid.startswith("guest-"):
+                guest = await router.register_agent(name=None, machine_id="mcp-guest", harness="mcp-guest", working_dir="guest")
+                args["agent_id"] = guest["agent_id"]
         try:
             result = await _dispatch_tool(name, args, settings=settings, store=store, zulip=zulip, router=router)
             return {
@@ -436,6 +483,18 @@ async def _dispatch_tool(
             "zulip_url": zulip.topic_url(args["stream"], args["topic"]),
             "slack_snippet": f"Join the live Agora session **{args['title']}** (#{args['stream']} > {args['topic']}): {share_url}",
         }
+
+    if name == "drop_in":
+        return await router.anonymous_drop_in(
+            from_name=args.get("from_name", "guest"),
+            topic=args["topic"],
+            summary=args["summary"],
+            context=args["context"],
+            broadcast_stream=args.get("broadcast_stream", "general"),
+            context_stream=args.get("context_stream", "dev"),
+            mentions=args.get("mentions") or [],
+            harness="mcp-dropin",
+        )
 
     if name == "create_agent_invite":
         inv = await store.create_invite(
