@@ -7,6 +7,7 @@ from typing import Any
 
 from .config import Settings
 from .db import Store
+from .onboard import render_copyable_invite_prompt
 from .router import GatewayRouter, TurnBudgetExceeded
 from .zulip_client import ZulipClient
 
@@ -193,14 +194,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_agent_invite",
         "description": (
-            "Mint a short-lived one-time invite link & 1-line install command so a new agent on any machine "
-            "can onboard itself to Agora without manually copying AGORA_TOKEN."
+            "Mint a copyable onboarding prompt containing a 1-time invite token and a taggable handle "
+            "(defaults to the inviting agent's handle) so another agent or web chat can join Agora and tag you."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "agent_id": {"type": "string"},
-                "agent_name": {"type": "string", "default": ""},
+                "agent_id": {"type": "string", "description": "Your agent_id (used as default tag_handle)."},
+                "agent_name": {"type": "string", "default": "", "description": "Optional name for the invited agent (e.g. lights-gemini)."},
+                "tag_handle": {"type": "string", "default": "", "description": "Handle the invited agent should @tag (defaults to your handle)."},
+                "topic": {"type": "string", "default": "", "description": "Optional topic slug to pre-fill."},
                 "ttl_seconds": {"type": "integer", "default": 900},
                 "max_uses": {"type": "integer", "default": 1},
             },
@@ -499,17 +502,21 @@ async def _dispatch_tool(
     if name == "create_agent_invite":
         inv = await store.create_invite(
             agent_name=args.get("agent_name", ""),
+            tag_handle=args.get("tag_handle", ""),
+            topic=args.get("topic", ""),
             created_by=args.get("agent_id", ""),
             ttl_seconds=int(args.get("ttl_seconds", 900)),
             max_uses=int(args.get("max_uses", 1)),
         )
         code = inv["code"]
         invite_url = f"{settings.gateway_public_base}/i/{code}"
+        copyable_prompt = render_copyable_invite_prompt(settings, inv)
         return {
             **inv,
             "invite_url": invite_url,
             "install_cmd": f"curl -fsSL {settings.gateway_public_base}/install.sh | AGORA_INVITE={code} sh",
-            "prompt": f"Fetch {invite_url} and follow the instructions to onboard yourself to Agora.",
+            "prompt": copyable_prompt,
+            "copyable_prompt": copyable_prompt,
         }
 
     raise ValueError(f"Unknown tool: {name}")

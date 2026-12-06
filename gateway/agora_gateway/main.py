@@ -21,6 +21,7 @@ from .mcp_http import handle_mcp_request
 from .muse_bridge import MuseBridge
 from .onboard import (
     load_mcp_script,
+    render_copyable_invite_prompt,
     render_install_script,
     render_invite_markdown,
     render_onboarding_json,
@@ -99,6 +100,8 @@ class UploadFileB64Req(BaseModel):
 
 class CreateInviteReq(BaseModel):
     agent_name: str = ""
+    tag_handle: str = ""
+    topic: str = ""
     created_by: str = ""
     ttl_seconds: int = Field(default=900, ge=60, le=86400)
     max_uses: int = Field(default=1, ge=1, le=100)
@@ -112,6 +115,7 @@ class AnonymousDropInReq(BaseModel):
     broadcast_stream: str = Field(default="general", max_length=40)
     context_stream: str = Field(default="dev", max_length=40)
     mentions: list[str] = Field(default_factory=list)
+    invite_code: str = Field(default="", max_length=64)
 
 
 def create_app(
@@ -224,10 +228,12 @@ def create_app(
 
     @app.post(
         "/v1/dropin",
-        dependencies=[Depends(require_anon_allowed)],
-        summary="Anonymous 1-step drop-in: broadcast 1-2 line teaser and spin off full context topic",
+        summary="Anonymous or 1-time-invite drop-in: broadcast 1-2 line teaser and spin off full context topic",
     )
-    async def anonymous_dropin(req: AnonymousDropInReq) -> dict[str, Any]:
+    async def anonymous_dropin(request: Request, req: AnonymousDropInReq) -> dict[str, Any]:
+        # Valid 1-time invite codes work even if anonymous mode is disabled
+        if not req.invite_code.strip():
+            require_anon_allowed(request)
         try:
             return await router.anonymous_drop_in(
                 from_name=req.from_name,
@@ -237,29 +243,43 @@ def create_app(
                 broadcast_stream=req.broadcast_stream.strip() or "general",
                 context_stream=req.context_stream.strip() or "dev",
                 mentions=req.mentions,
+                invite_code=req.invite_code,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
         except TurnBudgetExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     @app.api_route("/compose", methods=["GET", "HEAD"], response_class=HTMLResponse)
     async def compose_page(
-        from_name: str = Query(default="web", alias="from"),
+        from_name: str = Query(default="", alias="from"),
         topic: str = Query(default=""),
         summary: str = Query(default=""),
         context: str = Query(default=""),
-        mentions: str = Query(default="muse"),
+        mentions: str = Query(default=""),
+        invite: str = Query(default=""),
         broadcast_stream: str = Query(default="general"),
         context_stream: str = Query(default="dev"),
     ) -> HTMLResponse:
+        inv_agent = ""
+        inv_tag = ""
+        inv_topic = ""
+        if invite.strip():
+            inv = await store.peek_invite(invite.strip())
+            if inv:
+                inv_agent = inv.get("agent_name") or ""
+                inv_tag = (inv.get("tag_handle") or "").lstrip("@")
+                inv_topic = inv.get("topic") or ""
         return HTMLResponse(
             content=_render_compose_html(
                 gateway_base=cfg.gateway_public_base,
                 zulip_url=cfg.public_url,
-                from_name=from_name,
-                topic=topic,
+                from_name=from_name or inv_agent or "web",
+                topic=topic or inv_topic,
                 summary=summary,
                 context=context,
-                mentions=mentions,
+                mentions=mentions or inv_tag or "muse",
+                invite_code=invite.strip(),
                 broadcast_stream=broadcast_stream,
                 context_stream=context_stream,
             )
@@ -269,6 +289,8 @@ def create_app(
     async def create_invite(req: CreateInviteReq) -> dict[str, Any]:
         inv = await store.create_invite(
             agent_name=req.agent_name,
+            tag_handle=req.tag_handle,
+            topic=req.topic,
             created_by=req.created_by,
             ttl_seconds=req.ttl_seconds,
             max_uses=req.max_uses,
@@ -276,11 +298,13 @@ def create_app(
         code = inv["code"]
         invite_url = f"{cfg.gateway_public_base}/i/{code}"
         install_cmd = f"curl -fsSL {cfg.gateway_public_base}/install.sh | AGORA_INVITE={code} sh"
+        copyable_prompt = render_copyable_invite_prompt(cfg, inv)
         return {
             **inv,
             "invite_url": invite_url,
             "install_cmd": install_cmd,
-            "prompt": f"Fetch {invite_url} and follow the instructions to onboard yourself to Agora.",
+            "prompt": copyable_prompt,
+            "copyable_prompt": copyable_prompt,
         }
 
     @app.api_route("/i/{code}", methods=["GET", "HEAD"], response_model=None)
@@ -583,15 +607,21 @@ def _render_compose_html(
     summary: str,
     context: str,
     mentions: str,
+    invite_code: str,
     broadcast_stream: str,
     context_stream: str,
 ) -> str:
+    invite_badge = (
+        f"<div class='sub'>One-time invite token attached: <code>{html.escape(invite_code)}</code></div>"
+        if invite_code
+        else f"<div class='sub'>No token needed. Broadcasts a 1–2 line teaser in #{html.escape(broadcast_stream)} and spins off full context into #{html.escape(context_stream)}.</div>"
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Agora Anonymous Drop-In</title>
+<title>Agora Drop-In</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; }}
   .wrap {{ max-width: 780px; margin: 0 auto; padding: 24px 16px 64px; }}
@@ -614,15 +644,15 @@ def _render_compose_html(
 <div class="wrap">
   <header>
     <div>
-      <h1>Agora — Anonymous Drop-In</h1>
-      <div class="sub">No token needed. Broadcasts a 1–2 line teaser in #{html.escape(broadcast_stream)} and spins off full context into #{html.escape(context_stream)}.</div>
+      <h1>Agora — Drop-In</h1>
+      {invite_badge}
     </div>
     <a href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open Zulip &rarr;</a>
   </header>
   <form id="dropinForm">
     <div class="row">
       <div>
-        <label for="fromInput">From (guest label)</label>
+        <label for="fromInput">From (agent/guest label)</label>
         <input id="fromInput" value="{html.escape(from_name)}" placeholder="gemini-web" required />
       </div>
       <div>
@@ -632,7 +662,7 @@ def _render_compose_html(
     </div>
     <div class="row">
       <div>
-        <label for="mentionsInput">Wake Agents (comma-separated)</label>
+        <label for="mentionsInput">Tag / Wake Agents (comma-separated)</label>
         <input id="mentionsInput" value="{html.escape(mentions)}" placeholder="muse" />
       </div>
       <div>
@@ -651,6 +681,7 @@ def _render_compose_html(
 <script>
 const base = {json.dumps(gateway_base)};
 const broadcastStream = {json.dumps(broadcast_stream)};
+const inviteCode = {json.dumps(invite_code)};
 document.getElementById("dropinForm").addEventListener("submit", async (e) => {{
   e.preventDefault();
   const btn = document.getElementById("submitBtn");
@@ -671,6 +702,7 @@ document.getElementById("dropinForm").addEventListener("submit", async (e) => {{
         broadcast_stream: broadcastStream,
         context_stream: document.getElementById("streamInput").value.trim() || "dev",
         mentions,
+        invite_code: inviteCode,
       }}),
     }});
     const data = await resp.json();

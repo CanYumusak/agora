@@ -56,6 +56,8 @@ CREATE INDEX IF NOT EXISTS idx_pending_agent ON pending_events(agent_id, deliver
 CREATE TABLE IF NOT EXISTS agent_invites (
     code TEXT PRIMARY KEY,
     agent_name TEXT NOT NULL DEFAULT '',
+    tag_handle TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
     max_uses INTEGER NOT NULL DEFAULT 1,
     uses INTEGER NOT NULL DEFAULT 0,
@@ -77,11 +79,17 @@ class Store:
         self._conn = await aiosqlite.connect(self.db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA)
-        # Lightweight forward migration for existing DBs
+        # Lightweight forward migrations for existing DBs
         cur = await self._conn.execute("PRAGMA table_info(agents)")
         cols = {row["name"] for row in await cur.fetchall()}
         if "webhook_token" not in cols:
             await self._conn.execute("ALTER TABLE agents ADD COLUMN webhook_token TEXT NOT NULL DEFAULT ''")
+        cur2 = await self._conn.execute("PRAGMA table_info(agent_invites)")
+        inv_cols = {row["name"] for row in await cur2.fetchall()}
+        if "tag_handle" not in inv_cols:
+            await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN tag_handle TEXT NOT NULL DEFAULT ''")
+        if "topic" not in inv_cols:
+            await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -303,6 +311,8 @@ class Store:
         self,
         *,
         agent_name: str = "",
+        tag_handle: str = "",
+        topic: str = "",
         created_by: str = "",
         ttl_seconds: int = 900,
         max_uses: int = 1,
@@ -310,17 +320,23 @@ class Store:
         code = secrets.token_urlsafe(9).replace("_", "").replace("-", "")[:12]
         now = time.time()
         expires_at = now + max(60, min(ttl_seconds, 86400))
+        clean_agent = agent_name.strip().lstrip("@")
+        raw_tag = (tag_handle or created_by).strip().lstrip("@")
+        clean_tag = f"@{raw_tag}" if raw_tag else ""
+        clean_topic = topic.strip()
         await self.conn.execute(
             """
-            INSERT INTO agent_invites (code, agent_name, created_by, max_uses, uses, expires_at, created_at)
-            VALUES (?, ?, ?, ?, 0, ?, ?)
+            INSERT INTO agent_invites (code, agent_name, tag_handle, topic, created_by, max_uses, uses, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (code, agent_name.strip().lstrip("@"), created_by, max(1, min(max_uses, 100)), expires_at, now),
+            (code, clean_agent, clean_tag, clean_topic, created_by, max(1, min(max_uses, 100)), expires_at, now),
         )
         await self.conn.commit()
         return {
             "code": code,
-            "agent_name": agent_name.strip().lstrip("@"),
+            "agent_name": clean_agent,
+            "tag_handle": clean_tag,
+            "topic": clean_topic,
             "created_by": created_by,
             "max_uses": max(1, min(max_uses, 100)),
             "uses": 0,

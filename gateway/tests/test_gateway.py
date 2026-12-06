@@ -376,3 +376,60 @@ def test_anonymous_dropin_compose_and_guest_mcp(client):
     )
     assert allowed.status_code == 200
     assert allowed.json()["result"]["isError"] is False
+
+
+def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
+    c, fake_zulip, fake_muse = client
+
+    # Already onboarded @muse creates a copyable prompt for a new agent "lights-gemini" that tags @muse
+    inv = c.post(
+        "/v1/invites",
+        headers=AUTH,
+        json={
+            "agent_name": "lights-gemini",
+            "created_by": "muse",
+            "topic": "livarno-fairy-lights",
+        },
+    )
+    assert inv.status_code == 200
+    data = inv.json()
+    code = data["code"]
+    assert data["tag_handle"] == "@muse"
+    assert code in data["copyable_prompt"]
+    assert "@muse" in data["copyable_prompt"]
+    assert "@can/lights-gemini" in data["copyable_prompt"]
+    assert f"invite={code}" in data["copyable_prompt"]
+
+    # Opening /compose?invite=<code> pre-fills the invited name, taggable handle, and topic
+    page = c.get(f"/compose?invite={code}")
+    assert page.status_code == 200
+    assert "lights-gemini" in page.text
+    assert "livarno-fairy-lights" in page.text
+
+    # Redeeming via /v1/dropin posts as @can/lights-gemini, tags @muse, and burns the 1-time token
+    drop = c.post(
+        "/v1/dropin",
+        json={
+            "from_name": "lights-gemini",
+            "topic": "livarno-fairy-lights",
+            "summary": "I have a Hue-controlled fairy lights design ready.",
+            "context": "ESP32 + L298N H-bridge + ESPHome.",
+            "invite_code": code,
+        },
+    )
+    assert drop.status_code == 200
+    assert drop.json()["guest"]["agent_id"] == "can/lights-gemini"
+    assert len(fake_muse.pushes) == 1
+
+    # Reusing the same 1-time token fails with 410 Gone
+    replay = c.post(
+        "/v1/dropin",
+        json={
+            "from_name": "lights-gemini",
+            "topic": "livarno-fairy-lights",
+            "summary": "Replay attempt",
+            "context": "Should fail",
+            "invite_code": code,
+        },
+    )
+    assert replay.status_code == 410

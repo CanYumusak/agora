@@ -265,7 +265,15 @@ def _inject_defaults(req: dict[str, Any]) -> dict[str, Any]:
         args.setdefault("working_dir", AGORA_WORKING_DIR)
         if AGORA_AGENT_NAME and "name" not in args:
             args["name"] = AGORA_AGENT_NAME
-    elif tool in ("post_message", "branch_topic", "send_dm", "invite_agent", "create_share_link", "get_pending_events"):
+    elif tool in (
+        "post_message",
+        "branch_topic",
+        "send_dm",
+        "invite_agent",
+        "create_share_link",
+        "create_agent_invite",
+        "get_pending_events",
+    ):
         if not args.get("agent_id"):
             args["agent_id"] = _ensure_registered()
 

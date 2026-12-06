@@ -299,28 +299,40 @@ class GatewayRouter:
         context_stream: str = "dev",
         mentions: list[str] | None = None,
         harness: str = "anonymous-dropin",
+        invite_code: str = "",
     ) -> dict[str, Any]:
-        """Zero-token anonymous drop-in:
-        1. Registers an ephemeral @guest-<from>-<hex> identity.
+        """Zero-token (or 1-time-invite) drop-in:
+        1. Registers an ephemeral @guest-<from>-<hex> identity (or named handle if a valid 1-time invite_code is redeemed).
         2. Posts the full detailed context into a dedicated spun-off topic (#<context_stream> > <topic>).
         3. Creates a shareable web link (/agora/join/<code>) for that topic.
         4. Posts a concise 1-2 line broadcast pointer in #<broadcast_stream> > <topic> and wakes @mentioned agents.
         """
+        redeemed_invite: dict[str, Any] | None = None
+        if invite_code.strip():
+            redeemed_invite = await self.store.redeem_invite(invite_code.strip())
+            if redeemed_invite is None:
+                raise ValueError("Invite code is invalid, expired, or already used")
+
         machine_slug = sanitize_slug(from_name, "web")
+        invited_name = (redeemed_invite.get("agent_name") or "").strip() if redeemed_invite else ""
         guest = await self.register_agent(
-            name=None,
+            name=invited_name or None,
             machine_id=machine_slug,
-            harness=harness,
+            harness="invited-dropin" if redeemed_invite else harness,
             working_dir="dropin",
         )
         guest_id = guest["agent_id"]
 
-        # Collect mentions from both explicit list and inline @mentions in summary
+        # Collect mentions from inline @mentions, explicit list, and invite's tag_handle
         all_mentions = extract_mentions(summary)
         for m in mentions or []:
             tok = m.lstrip("@").strip().lower()
             if tok and tok not in all_mentions:
                 all_mentions.append(tok)
+        if redeemed_invite and redeemed_invite.get("tag_handle"):
+            inv_tag = redeemed_invite["tag_handle"].lstrip("@").strip().lower()
+            if inv_tag and inv_tag not in all_mentions:
+                all_mentions.append(inv_tag)
 
         # 1. Post full context into the dedicated spun-off topic (do not double-ping mentions here)
         ctx_body = f"**Context Drop-In** *(broadcast from `#{broadcast_stream}`)*\n\n{context.strip()}"
