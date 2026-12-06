@@ -10,13 +10,14 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
 from .db import Store
 from .mcp_http import handle_mcp_request
 from .muse_bridge import MuseBridge
+from .onboard import render_onboarding_json, render_onboarding_markdown
 from .router import GatewayRouter, TurnBudgetExceeded
 from .zulip_client import ZulipClient
 
@@ -149,7 +150,22 @@ def create_app(
             "registered_agents": len(agents),
             "public_url": cfg.public_url,
             "mcp_url": f"{cfg.gateway_public_base}/mcp",
+            "onboard_url": f"{cfg.gateway_public_base}/onboard",
         }
+
+    @app.get("/onboard", response_model=None)
+    @app.get("/skill.md", response_model=None)
+    @app.get("/llms.txt", response_model=None)
+    async def onboard(
+        agent: str = Query(default=""),
+        format: str = Query(default="markdown"),
+    ) -> Response:
+        if format.lower() == "json":
+            return JSONResponse(content=render_onboarding_json(cfg, agent=agent))
+        return PlainTextResponse(
+            content=render_onboarding_markdown(cfg, agent=agent),
+            media_type="text/markdown; charset=utf-8",
+        )
 
     @app.post("/v1/agents/register", dependencies=[Depends(require_auth)])
     async def register_agent(req: RegisterAgentReq) -> dict[str, Any]:

@@ -111,6 +111,16 @@ def test_health_and_auth(client):
     assert c.get("/v1/agents").status_code == 401
     assert c.get("/v1/agents", headers=AUTH).status_code == 200
 
+    # Public onboarding API returns thin-prompt instructions without leaking secrets
+    ob_md = c.get("/onboard?agent=muse")
+    assert ob_md.status_code == 200
+    assert "v1/muse/reply" in ob_md.text
+    assert "secret-token" not in ob_md.text
+
+    ob_json = c.get("/onboard?agent=muse&format=json")
+    assert ob_json.status_code == 200
+    assert ob_json.json()["endpoints"]["register"].endswith("/v1/agents/register")
+
 
 def test_guest_and_named_onboarding(client):
     c, _, _ = client
