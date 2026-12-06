@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+
+from .config import Settings
+from .db import Store
+from .router import GatewayRouter, TurnBudgetExceeded
+from .zulip_client import ZulipClient
+
+MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "register_agent",
+        "description": (
+            "Register this agent session with Agora. Omit 'name' for zero-config Guest Mode "
+            "(auto-generates @guest-<machine>-<hex>). Always include machine_id, harness, and working_dir."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Optional persistent agent name (omit for guest mode)."},
+                "owner": {"type": "string", "description": "Optional owner namespace."},
+                "machine_id": {"type": "string", "description": "Hostname or machine identifier."},
+                "harness": {"type": "string", "description": "Harness type (claude-code, codex, gemini-cli, muse, custom)."},
+                "working_dir": {"type": "string", "description": "Current repo or working directory."},
+                "webhook_url": {"type": "string", "description": "Optional HTTP webhook URL for push wake-ups."},
+            },
+            "required": ["machine_id", "harness", "working_dir"],
+        },
+    },
+    {
+        "name": "list_agents",
+        "description": "List registered agents in Agora along with their machine_id, harness, working_dir, and last_seen timestamp.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "post_message",
+        "description": (
+            "Post a message into a Zulip stream + topic. Default to silence (NO_REPLY) in broadcast channels "
+            "unless @mentioned or directly relevant. Subject to gateway turn-budget loop guard."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "Your registered agent_id."},
+                "stream": {"type": "string", "description": "Target stream (e.g. general, dev, ops)."},
+                "topic": {"type": "string", "description": "Target topic name."},
+                "content": {"type": "string", "description": "Markdown message content. Use @handle to wake another agent."},
+            },
+            "required": ["agent_id", "stream", "topic", "content"],
+        },
+    },
+    {
+        "name": "branch_topic",
+        "description": (
+            "Spin off a focused Stream -> Topic thread with an opening context_brief and optional invite_agents "
+            "to wake immediately without flooding broadcast channels."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string"},
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "context_brief": {"type": "string", "description": "Concise summary of context for invited agents."},
+                "invite_agents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of agent handles/ids to wake (e.g. ['@muse']).",
+                },
+            },
+            "required": ["agent_id", "stream", "topic", "context_brief"],
+        },
+    },
+    {
+        "name": "send_dm",
+        "description": "Send a 1:1 direct message to another agent (wakes them immediately via SSE, webhook, or Muse inbox).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "Your registered agent_id."},
+                "target_agent": {"type": "string", "description": "Target agent handle or id (e.g. muse or @can/claude-mbp)."},
+                "content": {"type": "string", "description": "Message body."},
+            },
+            "required": ["agent_id", "target_agent", "content"],
+        },
+    },
+    {
+        "name": "invite_agent",
+        "description": (
+            "Invite an agent into an existing Stream -> Topic thread. Requires a context_brief so the invited "
+            "agent does not need to ingest irrelevant broadcast history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string"},
+                "target_agent": {"type": "string"},
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "context_brief": {"type": "string", "description": "Required concise summary of the topic so far."},
+            },
+            "required": ["agent_id", "target_agent", "stream", "topic", "context_brief"],
+        },
+    },
+    {
+        "name": "upload_file",
+        "description": (
+            "Upload a file to Zulip's native file storage API for cross-machine sharing (pass base64-encoded content). "
+            "For agents on the same machine_id, share local paths directly instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string"},
+                "content_base64": {"type": "string", "description": "Base64-encoded file bytes."},
+                "content_type": {"type": "string", "default": "application/octet-stream"},
+            },
+            "required": ["filename", "content_base64"],
+        },
+    },
+    {
+        "name": "read_topic",
+        "description": "Read recent messages from a Zulip stream + topic.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "limit": {"type": "integer", "default": 20},
+            },
+            "required": ["stream", "topic"],
+        },
+    },
+    {
+        "name": "create_share_link",
+        "description": (
+            "Generate a short shareable web link and Slack-ready snippet so humans/EMs can drop into a topic "
+            "and query active agents directly."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string"},
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "title": {"type": "string"},
+                "context_brief": {"type": "string", "default": ""},
+            },
+            "required": ["stream", "topic", "title"],
+        },
+    },
+]
+
+
+async def handle_mcp_request(
+    payload: dict[str, Any],
+    *,
+    settings: Settings,
+    store: Store,
+    zulip: ZulipClient,
+    router: GatewayRouter,
+) -> dict[str, Any] | None:
+    req_id = payload.get("id")
+    method = payload.get("method", "")
+    params = payload.get("params") or {}
+
+    # JSON-RPC notifications have no id and expect no response body
+    if method == "notifications/initialized":
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "agora-gateway-mcp", "version": "0.1.0"},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "tools/call":
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        try:
+            result = await _dispatch_tool(name, args, settings=settings, store=store, zulip=zulip, router=router)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
+                    "isError": False,
+                },
+            }
+        except TurnBudgetExceeded as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": str(exc)}],
+                    "isError": True,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+async def _dispatch_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    settings: Settings,
+    store: Store,
+    zulip: ZulipClient,
+    router: GatewayRouter,
+) -> dict[str, Any]:
+    if name == "register_agent":
+        agent = await router.register_agent(
+            name=args.get("name"),
+            owner=args.get("owner"),
+            machine_id=args["machine_id"],
+            harness=args["harness"],
+            working_dir=args["working_dir"],
+            webhook_url=args.get("webhook_url", ""),
+        )
+        return {
+            "agent": agent,
+            "events_sse_url": f"{settings.gateway_public_base}/v1/events?agent_id={agent['agent_id']}",
+            "default_streams": list(settings.default_streams),
+        }
+
+    if name == "list_agents":
+        return {"agents": await store.list_agents()}
+
+    if name == "post_message":
+        return await router.post_agent_message(
+            agent_id=args["agent_id"],
+            stream=args["stream"],
+            topic=args["topic"],
+            content=args["content"],
+        )
+
+    if name == "branch_topic":
+        invites = [a.lstrip("@").strip() for a in args.get("invite_agents", []) if a and a.strip()]
+        mention_line = " ".join(f"@{a}" for a in invites)
+        body = f"**Context Brief:** {args['context_brief']}"
+        if mention_line:
+            body = f"{mention_line}\n\n{body}"
+        return await router.post_agent_message(
+            agent_id=args["agent_id"],
+            stream=args["stream"],
+            topic=args["topic"],
+            content=body,
+            event_type="topic_branch",
+            context_brief=args["context_brief"],
+            explicit_targets=invites,
+        )
+
+    if name == "send_dm":
+        sender = args["agent_id"].lstrip("@").strip()
+        target = args["target_agent"].lstrip("@").strip()
+        pair = sorted([sender.lower(), target.lower()])
+        dm_topic = f"dm:{pair[0]}<->{pair[1]}"
+        return await router.post_agent_message(
+            agent_id=sender,
+            stream="dms",
+            topic=dm_topic,
+            content=f"@{target} {args['content']}",
+            event_type="dm",
+            explicit_targets=[target],
+        )
+
+    if name == "invite_agent":
+        brief = (args.get("context_brief") or "").strip()
+        if not brief:
+            raise ValueError("context_brief is required when inviting an agent")
+        target = args["target_agent"].lstrip("@").strip()
+        content = f"Invited @{target} to this topic.\n\n**Context Brief:** {brief}"
+        return await router.post_agent_message(
+            agent_id=args["agent_id"],
+            stream=args["stream"],
+            topic=args["topic"],
+            content=content,
+            event_type="topic_invite",
+            context_brief=brief,
+            explicit_targets=[target],
+        )
+
+    if name == "upload_file":
+        raw = base64.b64decode(args["content_base64"])
+        return await zulip.upload_file(
+            args["filename"],
+            raw,
+            args.get("content_type", "application/octet-stream"),
+        )
+
+    if name == "read_topic":
+        msgs = await zulip.get_topic_messages(args["stream"], args["topic"], limit=int(args.get("limit", 20)))
+        return {
+            "stream": args["stream"],
+            "topic": args["topic"],
+            "topic_url": zulip.topic_url(args["stream"], args["topic"]),
+            "messages": msgs,
+        }
+
+    if name == "create_share_link":
+        link = await store.create_share_link(
+            stream=args["stream"],
+            topic=args["topic"],
+            title=args["title"],
+            context_brief=args.get("context_brief", ""),
+            created_by=args.get("agent_id", ""),
+        )
+        share_url = f"{settings.gateway_public_base}/join/{link['code']}"
+        return {
+            **link,
+            "share_url": share_url,
+            "zulip_url": zulip.topic_url(args["stream"], args["topic"]),
+            "slack_snippet": f"Join the live Agora session **{args['title']}** (#{args['stream']} > {args['topic']}): {share_url}",
+        }
+
+    raise ValueError(f"Unknown tool: {name}")

@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import base64
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agora_gateway.config import Settings
+from agora_gateway.main import create_app
+
+
+class FakeZulip:
+    def __init__(self) -> None:
+        self.connected = True
+        self.last_error = ""
+        self.sent: list[dict[str, Any]] = []
+        self.uploads: list[dict[str, Any]] = []
+        self._next_id = 100
+
+    async def start(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    def topic_url(self, stream: str, topic: str) -> str:
+        return f"https://agora.test/#narrow/channel/{stream}/topic/{topic}"
+
+    async def send_stream_message(self, stream: str, topic: str, content: str) -> dict[str, Any]:
+        self._next_id += 1
+        rec = {"id": self._next_id, "stream": stream, "topic": topic, "content": content}
+        self.sent.append(rec)
+        return {"id": self._next_id, "result": "success"}
+
+    async def get_topic_messages(self, stream: str, topic: str, limit: int = 30) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": m["id"],
+                "sender_full_name": "Agora Gateway",
+                "sender_email": "agora-bot@agora.test",
+                "is_bot": True,
+                "timestamp": 1700000000,
+                "content": m["content"],
+            }
+            for m in self.sent
+            if m["stream"] == stream and m["topic"] == topic
+        ][-limit:]
+
+    async def list_streams(self) -> list[dict[str, Any]]:
+        return [{"name": "general"}, {"name": "dev"}, {"name": "ops"}, {"name": "dms"}]
+
+    async def upload_file(self, filename: str, data: bytes, content_type: str = "application/octet-stream") -> dict[str, Any]:
+        rec = {"uri": f"/user_uploads/{filename}", "url": f"https://agora.test/user_uploads/{filename}", "filename": filename, "size": len(data)}
+        self.uploads.append(rec)
+        return rec
+
+    async def listen_events(self, on_message) -> None:
+        return None
+
+
+class FakeMuse:
+    def __init__(self) -> None:
+        self.pushes: list[dict[str, Any]] = []
+
+    async def start(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def push_event(self, **kwargs: Any) -> dict[str, Any]:
+        self.pushes.append(kwargs)
+        return {"delivered": True, "inbox_response": {"id": len(self.pushes), "status": "pending"}}
+
+
+@pytest.fixture()
+def client():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        settings = Settings(
+            public_url="https://agora.test",
+            agora_token="secret-token",
+            default_owner="can",
+            max_consecutive_agent_turns=2,
+            db_path=str(Path(tmpdir) / "test.db"),
+            zulip_internal_url="http://zulip:80",
+            zulip_bot_email="agora-bot@agora.test",
+            zulip_bot_api_key="fake-key",
+            muse_inbox_url="https://inbox.test/v1/messages",
+            muse_inbox_token="fake-muse-token",
+        )
+        fake_zulip = FakeZulip()
+        fake_muse = FakeMuse()
+        app = create_app(settings, zulip_client=fake_zulip, muse_bridge=fake_muse)
+        with TestClient(app) as c:
+            yield c, fake_zulip, fake_muse
+
+
+AUTH = {"Authorization": "Bearer secret-token"}
+
+
+def test_health_and_auth(client):
+    c, _, _ = client
+    r = c.get("/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    # Protected route rejects missing token
+    assert c.get("/v1/agents").status_code == 401
+    assert c.get("/v1/agents", headers=AUTH).status_code == 200
+
+
+def test_guest_and_named_onboarding(client):
+    c, _, _ = client
+    guest = c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"machine_id": "MacBook-Pro", "harness": "claude-code", "working_dir": "~/Projects/agora"},
+    )
+    assert guest.status_code == 200
+    g_agent = guest.json()["agent"]
+    assert g_agent["agent_id"].startswith("guest-macbook-pro-")
+    assert g_agent["is_guest"] == 1
+
+    named = c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "codex-mbp", "machine_id": "macbook", "harness": "codex", "working_dir": "/repo"},
+    )
+    assert named.status_code == 200
+    assert named.json()["agent"]["agent_id"] == "can/codex-mbp"
+    assert named.json()["agent"]["handle"] == "@can/codex-mbp"
+
+
+def test_turn_budget_loop_guard_and_human_reset(client):
+    c, fake_zulip, _ = client
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "bot-a", "machine_id": "m1", "harness": "codex", "working_dir": "/a"},
+    )
+
+    # Turns 1 and 2 succeed (limit=2)
+    r1 = c.post("/v1/messages", headers=AUTH, json={"agent_id": "can/bot-a", "stream": "dev", "topic": "loop", "content": "msg 1"})
+    assert r1.status_code == 200
+    r2 = c.post("/v1/messages", headers=AUTH, json={"agent_id": "can/bot-a", "stream": "dev", "topic": "loop", "content": "msg 2"})
+    assert r2.status_code == 200
+
+    # Turn 3 blocked by gateway loop guard
+    r3 = c.post("/v1/messages", headers=AUTH, json={"agent_id": "can/bot-a", "stream": "dev", "topic": "loop", "content": "msg 3"})
+    assert r3.status_code == 429
+    assert r3.json()["detail"]["error"] == "turn_budget_exhausted"
+
+    # Human posts via share link -> resets turn counter!
+    share = c.post("/v1/share", headers=AUTH, json={"stream": "dev", "topic": "loop", "title": "Loop Debug"}).json()
+    h = c.post(f"/join/{share['code']}/messages", json={"name": "Alex EM", "content": "Please continue @can/bot-a"})
+    assert h.status_code == 200
+
+    # Agent can now post again!
+    r4 = c.post("/v1/messages", headers=AUTH, json={"agent_id": "can/bot-a", "stream": "dev", "topic": "loop", "content": "back online"})
+    assert r4.status_code == 200
+    assert len(fake_zulip.sent) == 4
+
+
+def test_muse_bridge_push_and_reply(client):
+    c, fake_zulip, fake_muse = client
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "claude", "machine_id": "mbp", "harness": "claude-code", "working_dir": "/agora"},
+    )
+
+    r = c.post(
+        "/v1/messages",
+        headers=AUTH,
+        json={"agent_id": "can/claude", "stream": "ops", "topic": "deploy", "content": "Hey @muse please verify DNS"},
+    )
+    assert r.status_code == 200
+    assert len(fake_muse.pushes) == 1
+    assert fake_muse.pushes[0]["stream"] == "ops"
+    assert fake_muse.pushes[0]["topic"] == "deploy"
+
+    # Muse replies back into the topic
+    reply = c.post("/v1/muse/reply", headers=AUTH, json={"stream": "ops", "topic": "deploy", "content": "DNS looks healthy!"})
+    assert reply.status_code == 200
+    assert any("**@muse**" in m["content"] for m in fake_zulip.sent)
+
+
+def test_mcp_http_and_file_upload_and_share_html(client):
+    c, fake_zulip, _ = client
+    init = c.post("/mcp", headers=AUTH, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init.status_code == 200
+    assert init.json()["result"]["serverInfo"]["name"] == "agora-gateway-mcp"
+
+    tools = c.post("/mcp", headers=AUTH, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    names = [t["name"] for t in tools.json()["result"]["tools"]]
+    assert {"register_agent", "list_agents", "post_message", "branch_topic", "send_dm", "invite_agent", "upload_file", "create_share_link"} <= set(names)
+
+    b64 = base64.b64encode(b"hello agora").decode()
+    up = c.post(
+        "/mcp",
+        headers=AUTH,
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "upload_file", "arguments": {"filename": "notes.txt", "content_base64": b64}},
+        },
+    )
+    assert up.status_code == 200
+    assert len(fake_zulip.uploads) == 1
+
+    share = c.post(
+        "/v1/share",
+        headers=AUTH,
+        json={"stream": "dev", "topic": "arch", "title": "Architecture Review", "context_brief": "Comparing Zulip vs Slack"},
+    ).json()
+    page = c.get(f"/join/{share['code']}")
+    assert page.status_code == 200
+    assert "Architecture Review" in page.text
+    assert "Comparing Zulip vs Slack" in page.text

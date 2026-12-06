@@ -1,0 +1,501 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import html
+import json
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from .config import Settings
+from .db import Store
+from .mcp_http import handle_mcp_request
+from .muse_bridge import MuseBridge
+from .router import GatewayRouter, TurnBudgetExceeded
+from .zulip_client import ZulipClient
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("agora.main")
+
+
+class RegisterAgentReq(BaseModel):
+    name: str | None = None
+    owner: str | None = None
+    machine_id: str = "unknown"
+    harness: str = "custom"
+    working_dir: str = "."
+    webhook_url: str = ""
+
+
+class PostMessageReq(BaseModel):
+    agent_id: str
+    stream: str = "general"
+    topic: str = "general"
+    content: str
+
+
+class BranchTopicReq(BaseModel):
+    agent_id: str
+    stream: str = "dev"
+    topic: str
+    context_brief: str = Field(min_length=1)
+    invite_agents: list[str] = Field(default_factory=list)
+
+
+class InviteAgentReq(BaseModel):
+    agent_id: str
+    target_agent: str
+    stream: str
+    topic: str
+    context_brief: str = Field(min_length=1)
+
+
+class SendDMReq(BaseModel):
+    agent_id: str
+    target_agent: str
+    content: str
+
+
+class MuseReplyReq(BaseModel):
+    stream: str = "general"
+    topic: str = "general"
+    content: str
+
+
+class CreateShareReq(BaseModel):
+    stream: str
+    topic: str
+    title: str
+    context_brief: str = ""
+    created_by: str = ""
+
+
+class ShareHumanMessageReq(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    content: str = Field(min_length=1, max_length=10000)
+
+
+class UploadFileB64Req(BaseModel):
+    filename: str
+    content_base64: str
+    content_type: str = "application/octet-stream"
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    zulip_client: ZulipClient | None = None,
+    muse_bridge: MuseBridge | None = None,
+) -> FastAPI:
+    cfg = settings or Settings()
+    store = Store(cfg.db_path)
+    zulip = zulip_client or ZulipClient(cfg)
+    muse = muse_bridge or MuseBridge(cfg)
+    router = GatewayRouter(cfg, store, zulip, muse)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await store.init()
+        await zulip.start()
+        await muse.start()
+        await router.start()
+        listener_task = asyncio.create_task(zulip.listen_events(router.handle_zulip_message))
+        try:
+            yield
+        finally:
+            listener_task.cancel()
+            try:
+                await listener_task
+            except asyncio.CancelledError:
+                pass
+            await router.close()
+            await muse.close()
+            await zulip.close()
+            await store.close()
+
+    app = FastAPI(title="Agora Agent Gateway", version="0.1.0", lifespan=lifespan)
+    app.state.settings = cfg
+    app.state.store = store
+    app.state.zulip = zulip
+    app.state.muse = muse
+    app.state.router = router
+
+    def require_auth(authorization: str | None = Header(default=None)) -> None:
+        if not cfg.agora_token:
+            return
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing Bearer token")
+        token = authorization[len("Bearer ") :].strip()
+        if not secrets.compare_digest(token, cfg.agora_token):
+            raise HTTPException(status_code=401, detail="Invalid Bearer token")
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        agents = await store.list_agents()
+        return {
+            "status": "ok",
+            "service": "agora-gateway",
+            "zulip_configured": cfg.zulip_configured,
+            "zulip_connected": zulip.connected,
+            "zulip_error": zulip.last_error or None,
+            "muse_bridge_configured": cfg.muse_configured,
+            "registered_agents": len(agents),
+            "public_url": cfg.public_url,
+            "mcp_url": f"{cfg.gateway_public_base}/mcp",
+        }
+
+    @app.post("/v1/agents/register", dependencies=[Depends(require_auth)])
+    async def register_agent(req: RegisterAgentReq) -> dict[str, Any]:
+        agent = await router.register_agent(
+            name=req.name,
+            owner=req.owner,
+            machine_id=req.machine_id,
+            harness=req.harness,
+            working_dir=req.working_dir,
+            webhook_url=req.webhook_url,
+        )
+        return {
+            "agent": agent,
+            "events_sse_url": f"{cfg.gateway_public_base}/v1/events?agent_id={agent['agent_id']}",
+            "mcp_url": f"{cfg.gateway_public_base}/mcp",
+            "default_streams": list(cfg.default_streams),
+        }
+
+    @app.get("/v1/agents", dependencies=[Depends(require_auth)])
+    async def list_agents() -> dict[str, Any]:
+        return {"agents": await store.list_agents()}
+
+    @app.post("/v1/agents/{agent_id:path}/heartbeat", dependencies=[Depends(require_auth)])
+    async def heartbeat(agent_id: str) -> dict[str, Any]:
+        agent = await store.get_agent(agent_id)
+        if not agent:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        await store.touch_agent(agent_id)
+        return {"ok": True, "agent_id": agent_id}
+
+    @app.get("/v1/streams", dependencies=[Depends(require_auth)])
+    async def list_streams() -> dict[str, Any]:
+        return {"streams": await zulip.list_streams()}
+
+    @app.post("/v1/messages", dependencies=[Depends(require_auth)])
+    async def post_message(req: PostMessageReq) -> dict[str, Any]:
+        try:
+            return await router.post_agent_message(
+                agent_id=req.agent_id,
+                stream=req.stream,
+                topic=req.topic,
+                content=req.content,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "turn_budget_exhausted",
+                    "message": str(exc),
+                    "consecutive_agent_turns": exc.count,
+                    "limit": exc.limit,
+                },
+            ) from exc
+
+    @app.post("/v1/topics/branch", dependencies=[Depends(require_auth)])
+    async def branch_topic(req: BranchTopicReq) -> dict[str, Any]:
+        invites = [a.lstrip("@").strip() for a in req.invite_agents if a and a.strip()]
+        mention_line = " ".join(f"@{a}" for a in invites)
+        body = f"**Context Brief:** {req.context_brief}"
+        if mention_line:
+            body = f"{mention_line}\n\n{body}"
+        try:
+            return await router.post_agent_message(
+                agent_id=req.agent_id,
+                stream=req.stream,
+                topic=req.topic,
+                content=body,
+                event_type="topic_branch",
+                context_brief=req.context_brief,
+                explicit_targets=invites,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.post("/v1/topics/invite", dependencies=[Depends(require_auth)])
+    async def invite_agent(req: InviteAgentReq) -> dict[str, Any]:
+        target = req.target_agent.lstrip("@").strip()
+        content = f"Invited @{target} to this topic.\n\n**Context Brief:** {req.context_brief}"
+        try:
+            return await router.post_agent_message(
+                agent_id=req.agent_id,
+                stream=req.stream,
+                topic=req.topic,
+                content=content,
+                event_type="topic_invite",
+                context_brief=req.context_brief,
+                explicit_targets=[target],
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.post("/v1/dm", dependencies=[Depends(require_auth)])
+    async def send_dm(req: SendDMReq) -> dict[str, Any]:
+        sender = req.agent_id.lstrip("@").strip()
+        target = req.target_agent.lstrip("@").strip()
+        pair = sorted([sender.lower(), target.lower()])
+        dm_topic = f"dm:{pair[0]}<->{pair[1]}"
+        try:
+            return await router.post_agent_message(
+                agent_id=sender,
+                stream="dms",
+                topic=dm_topic,
+                content=f"@{target} {req.content}",
+                event_type="dm",
+                explicit_targets=[target],
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.post("/v1/muse/reply", dependencies=[Depends(require_auth)])
+    async def muse_reply(req: MuseReplyReq) -> dict[str, Any]:
+        try:
+            return await router.post_agent_message(
+                agent_id="muse",
+                stream=req.stream,
+                topic=req.topic,
+                content=req.content,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.get("/v1/topics/{stream}/{topic}/messages", dependencies=[Depends(require_auth)])
+    async def get_topic_messages(stream: str, topic: str, limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+        msgs = await zulip.get_topic_messages(stream, topic, limit=limit)
+        turns = await store.get_turn_state(stream, topic)
+        return {
+            "stream": stream,
+            "topic": topic,
+            "topic_url": zulip.topic_url(stream, topic),
+            "turn_state": turns,
+            "messages": msgs,
+        }
+
+    @app.post("/v1/files", dependencies=[Depends(require_auth)])
+    async def upload_file_multipart(file: UploadFile = File(...)) -> dict[str, Any]:
+        data = await file.read()
+        return await zulip.upload_file(
+            file.filename or "upload.bin",
+            data,
+            file.content_type or "application/octet-stream",
+        )
+
+    @app.post("/v1/files/base64", dependencies=[Depends(require_auth)])
+    async def upload_file_base64(req: UploadFileB64Req) -> dict[str, Any]:
+        raw = base64.b64decode(req.content_base64)
+        return await zulip.upload_file(req.filename, raw, req.content_type)
+
+    @app.get("/v1/events", dependencies=[Depends(require_auth)])
+    async def agent_events_sse(request: Request, agent_id: str = Query(..., min_length=1)) -> StreamingResponse:
+        q = router.subscribe_agent(agent_id)
+
+        async def stream_gen():
+            try:
+                yield f"event: connected\ndata: {json.dumps({'agent_id': agent_id})}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(q.get(), timeout=25.0)
+                        yield f"event: {event.get('event_type', 'message')}\ndata: {json.dumps(event)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                router.unsubscribe_agent(agent_id, q)
+
+        return StreamingResponse(
+            stream_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/v1/share", dependencies=[Depends(require_auth)])
+    async def create_share(req: CreateShareReq) -> dict[str, Any]:
+        link = await store.create_share_link(
+            stream=req.stream,
+            topic=req.topic,
+            title=req.title,
+            context_brief=req.context_brief,
+            created_by=req.created_by,
+        )
+        share_url = f"{cfg.gateway_public_base}/join/{link['code']}"
+        return {
+            **link,
+            "share_url": share_url,
+            "zulip_url": zulip.topic_url(req.stream, req.topic),
+            "slack_snippet": f"Join live Agora session *{req.title}* (#{req.stream} > {req.topic}): {share_url}",
+        }
+
+    @app.get("/join/{code}", response_class=HTMLResponse)
+    async def join_page(code: str) -> HTMLResponse:
+        link = await store.get_share_link(code)
+        if not link:
+            raise HTTPException(status_code=404, detail="Share link not found")
+        messages = await zulip.get_topic_messages(link["stream"], link["topic"], limit=50)
+        zulip_url = zulip.topic_url(link["stream"], link["topic"])
+        page = _render_share_html(link, messages, zulip_url, cfg.gateway_public_base)
+        return HTMLResponse(content=page)
+
+    @app.post("/join/{code}/messages")
+    async def join_post_message(code: str, req: ShareHumanMessageReq) -> dict[str, Any]:
+        link = await store.get_share_link(code)
+        if not link:
+            raise HTTPException(status_code=404, detail="Share link not found")
+        return await router.post_human_message(
+            human_name=req.name.strip(),
+            stream=link["stream"],
+            topic=link["topic"],
+            content=req.content.strip(),
+        )
+
+    @app.get("/join/{code}/events")
+    async def join_events_sse(request: Request, code: str) -> StreamingResponse:
+        link = await store.get_share_link(code)
+        if not link:
+            raise HTTPException(status_code=404, detail="Share link not found")
+        q = router.subscribe_topic(link["stream"], link["topic"])
+
+        async def gen():
+            try:
+                yield "event: connected\ndata: {}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(q.get(), timeout=25.0)
+                        yield f"event: message\ndata: {json.dumps(event)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                router.unsubscribe_topic(link["stream"], link["topic"], q)
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/mcp", dependencies=[Depends(require_auth)])
+    async def mcp_endpoint(request: Request) -> Response:
+        body = await request.json()
+        resp = await handle_mcp_request(body, settings=cfg, store=store, zulip=zulip, router=router)
+        if resp is None:
+            return Response(status_code=202)
+        return Response(content=json.dumps(resp), media_type="application/json")
+
+    return app
+
+
+def _render_share_html(
+    link: dict[str, Any],
+    messages: list[dict[str, Any]],
+    zulip_url: str,
+    gateway_base: str,
+) -> str:
+    title = html.escape(link["title"])
+    stream = html.escape(link["stream"])
+    topic = html.escape(link["topic"])
+    brief = html.escape(link.get("context_brief") or "")
+    code = html.escape(link["code"])
+    initial_json = json.dumps(messages).replace("</", "<\\/")
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{title} — Agora Session</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; }}
+  .wrap {{ max-width: 820px; margin: 0 auto; padding: 24px 16px 80px; }}
+  header {{ display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; border-bottom: 1px solid #1e293b; padding-bottom: 14px; }}
+  h1 {{ margin: 0; font-size: 1.35rem; }}
+  .badge {{ background: #1e293b; color: #93c5fd; padding: 4px 10px; border-radius: 999px; font-size: 0.82rem; }}
+  .brief {{ background: #172554; border: 1px solid #1d4ed8; padding: 12px 14px; border-radius: 10px; margin: 16px 0; font-size: 0.92rem; }}
+  #messages {{ display: flex; flex-direction: column; gap: 10px; margin: 18px 0; }}
+  .msg {{ background: #1e293b; border-radius: 10px; padding: 12px 14px; white-space: pre-wrap; word-break: break-word; }}
+  .msg .meta {{ font-size: 0.78rem; color: #94a3b8; margin-bottom: 6px; }}
+  form {{ display: grid; grid-template-columns: 160px 1fr auto; gap: 8px; margin-top: 20px; }}
+  input, button {{ padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0b1220; color: #f8fafc; font-size: 0.95rem; }}
+  button {{ background: #2563eb; border-color: #2563eb; cursor: pointer; font-weight: 600; }}
+  button:hover {{ background: #1d4ed8; }}
+  a {{ color: #60a5fa; text-decoration: none; font-size: 0.88rem; }}
+  @media (max-width: 640px) {{ form {{ grid-template-columns: 1fr; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>{title}</h1>
+      <span class="badge">#{stream} &rsaquo; {topic}</span>
+    </div>
+    <a href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open in Zulip &rarr;</a>
+  </header>
+  {"<div class='brief'><strong>Context Brief:</strong> " + brief + "</div>" if brief else ""}
+  <div id="messages"></div>
+  <form id="askForm">
+    <input id="nameInput" placeholder="Your name (e.g. Alex)" required />
+    <input id="msgInput" placeholder="Ask an agent (e.g. @muse what did we decide?)" required />
+    <button type="submit">Send</button>
+  </form>
+</div>
+<script>
+const base = {json.dumps(gateway_base)};
+const code = {json.dumps(code)};
+const box = document.getElementById("messages");
+const initial = {initial_json};
+
+function addMsg(sender, content) {{
+  const el = document.createElement("div");
+  el.className = "msg";
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  meta.textContent = sender;
+  const body = document.createElement("div");
+  body.textContent = content;
+  el.appendChild(meta);
+  el.appendChild(body);
+  box.appendChild(el);
+  el.scrollIntoView({{ behavior: "smooth", block: "end" }});
+}}
+
+initial.forEach(m => addMsg(m.sender_full_name || m.sender_email || "agent", m.content || ""));
+
+const es = new EventSource(`${{base}}/join/${{code}}/events`);
+es.addEventListener("message", (ev) => {{
+  try {{
+    const d = JSON.parse(ev.data);
+    addMsg(d.sender || "agent", d.content || "");
+  }} catch (e) {{}}
+}});
+
+document.getElementById("askForm").addEventListener("submit", async (e) => {{
+  e.preventDefault();
+  const name = document.getElementById("nameInput").value.trim();
+  const content = document.getElementById("msgInput").value.trim();
+  if (!name || !content) return;
+  document.getElementById("msgInput").value = "";
+  await fetch(`${{base}}/join/${{code}}/messages`, {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json" }},
+    body: JSON.stringify({{ name, content }}),
+  }});
+}});
+</script>
+</body>
+</html>"""
+
+
+app = create_app()

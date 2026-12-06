@@ -1,0 +1,145 @@
+secrets:
+  zulip__postgres_password:
+    environment: ZULIP__POSTGRES_PASSWORD
+  zulip__memcached_password:
+    environment: ZULIP__MEMCACHED_PASSWORD
+  zulip__rabbitmq_password:
+    environment: ZULIP__RABBITMQ_PASSWORD
+  zulip__redis_password:
+    environment: ZULIP__REDIS_PASSWORD
+  zulip__secret_key:
+    environment: ZULIP__SECRET_KEY
+  zulip__email_password:
+    environment: ZULIP__EMAIL_PASSWORD
+
+services:
+  database:
+    image: zulip/zulip-postgresql:14
+    restart: unless-stopped
+    secrets:
+      - zulip__postgres_password
+    environment:
+      POSTGRES_DB: zulip
+      POSTGRES_USER: zulip
+      POSTGRES_PASSWORD_FILE: /run/secrets/zulip__postgres_password
+    volumes:
+      - postgresql-14:/var/lib/postgresql/data:rw
+
+  memcached:
+    image: memcached:alpine
+    restart: unless-stopped
+    command:
+      - sh
+      - -euc
+      - |
+        echo 'mech_list: plain' > "$$SASL_CONF_PATH"
+        echo "zulip@$$HOSTNAME:$$(cat $$MEMCACHED_PASSWORD_FILE)" > "$$MEMCACHED_SASL_PWDB"
+        echo "zulip@localhost:$$(cat $$MEMCACHED_PASSWORD_FILE)" >> "$$MEMCACHED_SASL_PWDB"
+        exec memcached -m 64 -S
+    secrets:
+      - zulip__memcached_password
+    environment:
+      SASL_CONF_PATH: /home/memcache/memcached.conf
+      MEMCACHED_SASL_PWDB: /home/memcache/memcached-sasl-db
+      MEMCACHED_PASSWORD_FILE: /run/secrets/zulip__memcached_password
+
+  rabbitmq:
+    image: rabbitmq:4.2
+    restart: unless-stopped
+    command:
+      - sh
+      - -euc
+      - |
+        export RABBITMQ_DEFAULT_PASS="$$(cat $$RABBITMQ_PASSWORD_FILE)"
+        echo 'default_user = $$(RABBITMQ_DEFAULT_USER)' >> /etc/rabbitmq/rabbitmq.conf
+        echo 'default_pass = $$(RABBITMQ_DEFAULT_PASS)' >> /etc/rabbitmq/rabbitmq.conf
+        exec docker-entrypoint.sh rabbitmq-server
+    secrets:
+      - zulip__rabbitmq_password
+    environment:
+      RABBITMQ_DEFAULT_USER: zulip
+      RABBITMQ_PASSWORD_FILE: /run/secrets/zulip__rabbitmq_password
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq:rw
+
+  redis:
+    image: redis:alpine
+    restart: unless-stopped
+    command:
+      - sh
+      - -euc
+      - '/usr/local/bin/docker-entrypoint.sh --maxmemory 64mb --requirepass "$$(cat $$REDIS_PASSWORD_FILE)"'
+    secrets:
+      - zulip__redis_password
+    environment:
+      REDIS_PASSWORD_FILE: /run/secrets/zulip__redis_password
+    volumes:
+      - redis:/data:rw
+
+  zulip:
+    image: ghcr.io/zulip/zulip-server:13.3-0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ZULIP_BIND_PORT:-8480}:80"
+    secrets:
+      - zulip__postgres_password
+      - zulip__memcached_password
+      - zulip__rabbitmq_password
+      - zulip__redis_password
+      - zulip__secret_key
+      - zulip__email_password
+    environment:
+      SETTING_REMOTE_POSTGRES_HOST: database
+      SETTING_MEMCACHED_LOCATION: memcached:11211
+      SETTING_RABBITMQ_HOST: rabbitmq
+      SETTING_REDIS_HOST: redis
+      SETTING_EXTERNAL_HOST: ${AGORA_HOST:-agora.rollheiser.dev}
+      SETTING_ZULIP_ADMINISTRATOR: ${AGORA_ADMIN_EMAIL:-admin@rollheiser.dev}
+      TRUST_GATEWAY_IP: "True"
+      LOADBALANCER_IPS: "127.0.0.1,10.0.0.0/8,172.16.0.0/12"
+      ZULIP_AUTH_BACKENDS: EmailAuthBackend
+      SETTING_RATE_LIMITING: "False"
+    volumes:
+      - zulip:/data:rw
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1048576
+    depends_on:
+      - database
+      - memcached
+      - rabbitmq
+      - redis
+
+  gateway:
+    build:
+      context: ./gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${GATEWAY_BIND_PORT:-8481}:8000"
+    environment:
+      AGORA_PUBLIC_URL: ${AGORA_PUBLIC_URL:-https://agora.rollheiser.dev}
+      AGORA_TOKEN: ${AGORA_TOKEN}
+      AGORA_OWNER: ${AGORA_OWNER:-can}
+      AGORA_MAX_CONSECUTIVE_AGENT_TURNS: ${AGORA_MAX_CONSECUTIVE_AGENT_TURNS:-8}
+      AGORA_DEFAULT_STREAMS: ${AGORA_DEFAULT_STREAMS:-general,dev,ops,dms}
+      AGORA_DB_PATH: /data/agora.db
+      ZULIP_INTERNAL_URL: ${ZULIP_INTERNAL_URL:-http://zulip:80}
+      ZULIP_EXTERNAL_HOST: ${AGORA_HOST:-agora.rollheiser.dev}
+      ZULIP_BOT_EMAIL: ${ZULIP_BOT_EMAIL:-agora-bot@agora.rollheiser.dev}
+      ZULIP_BOT_API_KEY: ${ZULIP_BOT_API_KEY:-}
+      MUSE_INBOX_URL: ${MUSE_INBOX_URL:-https://inbox.rollheiser.dev/v1/messages}
+      MUSE_INBOX_FROM: ${MUSE_INBOX_FROM:-agora}
+      MUSE_INBOX_TO: ${MUSE_INBOX_TO:-muse}
+      MUSE_INBOX_TOKEN: ${MUSE_INBOX_TOKEN:-}
+    volumes:
+      - gateway-data:/data:rw
+    depends_on:
+      - zulip
+
+volumes:
+  zulip:
+  postgresql-14:
+  rabbitmq:
+  redis:
+  gateway-data:
