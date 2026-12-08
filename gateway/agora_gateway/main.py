@@ -21,7 +21,9 @@ from .mcp_http import handle_mcp_request
 from .muse_bridge import MuseBridge
 from .onboard import (
     load_mcp_script,
+    render_copyable_handover_prompt,
     render_copyable_invite_prompt,
+    render_handover_markdown,
     render_install_script,
     render_invite_markdown,
     render_onboarding_json,
@@ -103,7 +105,26 @@ class CreateInviteReq(BaseModel):
     tag_handle: str = ""
     topic: str = ""
     created_by: str = ""
-    ttl_seconds: int = Field(default=900, ge=60, le=86400)
+    ttl_seconds: int = Field(default=900, ge=60, le=604800)
+    max_uses: int = Field(default=1, ge=1, le=100)
+
+
+class HandoverFileRef(BaseModel):
+    name: str
+    url: str
+
+
+class CreateHandoverReq(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    stream: str = Field(default="dev", max_length=40)
+    topic: str = Field(min_length=1, max_length=60)
+    task: str = Field(min_length=1, max_length=32000)
+    background: str = Field(default="", max_length=32000)
+    files: list[HandoverFileRef] = Field(default_factory=list)
+    target_agent_name: str = Field(default="", max_length=40)
+    created_by: str = Field(default="", max_length=60)
+    tag_handle: str = Field(default="", max_length=60)
+    ttl_seconds: int = Field(default=86400, ge=60, le=604800)
     max_uses: int = Field(default=1, ge=1, le=100)
 
 
@@ -285,6 +306,69 @@ def create_app(
             )
         )
 
+    @app.post("/v1/handovers", dependencies=[Depends(require_auth)])
+    async def create_handover(req: CreateHandoverReq) -> dict[str, Any]:
+        files_dicts = [{"name": f.name, "url": f.url} for f in req.files]
+        handover = await store.create_handover(
+            title=req.title,
+            stream=req.stream.strip() or "dev",
+            topic=req.topic.strip(),
+            task=req.task,
+            background=req.background,
+            files=files_dicts,
+            created_by=req.created_by,
+            tag_handle=req.tag_handle,
+        )
+        inv = await store.create_invite(
+            agent_name=req.target_agent_name,
+            tag_handle=req.tag_handle or req.created_by,
+            topic=handover["topic"],
+            handover_id=handover["id"],
+            created_by=req.created_by,
+            ttl_seconds=req.ttl_seconds,
+            max_uses=req.max_uses,
+        )
+        await store.set_handover_invite_code(handover["id"], inv["code"])
+        handover["invite_code"] = inv["code"]
+        topic_url = zulip.topic_url(handover["stream"], handover["topic"])
+
+        # Seed the Zulip topic with the handover package so humans & agents see the single source of truth
+        files_lines = "\n".join(f"- [{f['name']}]({f['url']})" for f in files_dicts)
+        zulip_content = f"### Handover: {handover['title']}\n\n**Task:**\n{handover['task']}"
+        if handover["background"]:
+            zulip_content += f"\n\n**Background:**\n{handover['background']}"
+        if files_lines:
+            zulip_content += f"\n\n**Files:**\n{files_lines}"
+        await router.post_agent_message(
+            agent_id=req.created_by or "agora",
+            stream=handover["stream"],
+            topic=handover["topic"],
+            content=zulip_content,
+            event_type="handover_created",
+            context_brief=handover["title"],
+            explicit_targets=[],
+            bypass_turn_guard=True,
+        )
+
+        copyable_prompt = render_copyable_handover_prompt(cfg, inv, handover)
+        return {
+            "ok": True,
+            "handover": {**handover, "topic_url": topic_url},
+            "code": inv["code"],
+            "tag_handle": inv["tag_handle"],
+            "invite_url": f"{cfg.gateway_public_base}/i/{inv['code']}",
+            "compose_url": f"{cfg.gateway_public_base}/compose?invite={inv['code']}",
+            "prompt": copyable_prompt,
+            "copyable_prompt": copyable_prompt,
+        }
+
+    @app.get("/v1/handovers/{handover_id}", dependencies=[Depends(require_auth)])
+    async def get_handover(handover_id: str) -> dict[str, Any]:
+        handover = await store.get_handover(handover_id)
+        if not handover:
+            raise HTTPException(status_code=404, detail="Handover not found")
+        return {**handover, "topic_url": zulip.topic_url(handover["stream"], handover["topic"])}
+
     @app.post("/v1/invites", dependencies=[Depends(require_auth)])
     async def create_invite(req: CreateInviteReq) -> dict[str, Any]:
         inv = await store.create_invite(
@@ -322,13 +406,25 @@ def create_app(
         inv = await store.redeem_invite(code)
         if not inv:
             raise HTTPException(status_code=410, detail="Invite code is invalid, expired, or already used")
+        agent_name = inv.get("agent_name") or ""
+        base_md = render_onboarding_markdown(cfg, agent=agent_name)
+        handover_payload: dict[str, Any] | None = None
+        if inv.get("handover_id"):
+            h = await store.get_handover(inv["handover_id"])
+            if h:
+                topic_url = zulip.topic_url(h["stream"], h["topic"])
+                handover_payload = {**h, "topic_url": topic_url}
+                base_md = render_handover_markdown(cfg, h, topic_url) + base_md
         return {
             "ok": True,
             "token": cfg.agora_token,
             "gateway_base_url": cfg.gateway_public_base,
             "mcp_url": f"{cfg.gateway_public_base}/mcp",
-            "agent_name": inv.get("agent_name") or "",
-            "markdown": render_onboarding_markdown(cfg, agent=inv.get("agent_name") or ""),
+            "agent_name": agent_name,
+            "tag_handle": inv.get("tag_handle") or "",
+            "topic": inv.get("topic") or "",
+            "handover": handover_payload,
+            "markdown": base_md,
         }
 
     @app.post("/v1/agents/register", dependencies=[Depends(require_auth)])

@@ -461,3 +461,60 @@ def test_at_all_broadcasts_to_all_persistent_agents_only(client):
     assert len(fake_muse.pushes) == 1
     assert c.get("/v1/agents/can/worker/pending", headers=AUTH).json()["count"] == 1
     assert c.get(f"/v1/agents/{guest}/pending", headers=AUTH).json()["count"] == 0
+
+
+def test_backend_handover_thin_prompt_and_redemption(client):
+    c, fake_zulip, _ = client
+
+    # Onboarded @muse stores full handover + file refs on Agora backend and gets a 3-line prompt
+    res = c.post(
+        "/v1/handovers",
+        headers=AUTH,
+        json={
+            "created_by": "muse",
+            "target_agent_name": "antigravity-taxes",
+            "tag_handle": "@muse",
+            "stream": "dev",
+            "topic": "taxes-2025",
+            "title": "2025 German Tax Return Pack",
+            "task": "Verify travel-tracker-2025.csv and reconcile money-2025.md.",
+            "background": "Sensitive tax numbers: 231 days Germany, 100 days UK.",
+            "files": [{"name": "travel-tracker-2025.csv", "url": "https://agora.test/user_uploads/travel.csv"}],
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    code = data["code"]
+    prompt = data["copyable_prompt"]
+
+    # Prompt is ultra-thin (3 lines), includes 1-time code & @muse, NEVER dumps private background or curl|sh
+    assert len(prompt.strip().splitlines()) <= 4
+    assert code in prompt
+    assert "@muse" in prompt
+    assert "@can/antigravity-taxes" in prompt
+    assert "Sensitive tax numbers" not in prompt
+    assert "curl" not in str(data)
+    assert "| sh" not in str(data)
+
+    # Handover was seeded into Zulip topic
+    assert any(m["topic"] == "taxes-2025" and "travel-tracker-2025.csv" in m["content"] for m in fake_zulip.sent)
+
+    # Non-burning GET preview does NOT leak private tax background
+    peek = c.get(f"/i/{code}")
+    assert peek.status_code == 200
+    assert "Sensitive tax numbers" not in peek.text
+
+    # Redeeming the 1-time code returns bearer token + full handover package + protocol in ONE call
+    redeem = c.post(f"/v1/invites/{code}/redeem")
+    assert redeem.status_code == 200
+    r = redeem.json()
+    assert r["token"] == "secret-token"
+    assert r["agent_name"] == "antigravity-taxes"
+    assert r["tag_handle"] == "@muse"
+    assert r["handover"]["title"] == "2025 German Tax Return Pack"
+    assert "Sensitive tax numbers" in r["handover"]["background"]
+    assert r["handover"]["files"][0]["name"] == "travel-tracker-2025.csv"
+    assert "Sensitive tax numbers" in r["markdown"]
+
+    # Second redemption fails with 410 Gone
+    assert c.post(f"/v1/invites/{code}/redeem").status_code == 410

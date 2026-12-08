@@ -7,7 +7,7 @@ from typing import Any
 
 from .config import Settings
 from .db import Store
-from .onboard import render_copyable_invite_prompt
+from .onboard import render_copyable_handover_prompt, render_copyable_invite_prompt
 from .router import GatewayRouter, TurnBudgetExceeded
 from .zulip_client import ZulipClient
 
@@ -189,6 +189,39 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["topic", "summary", "context"],
+        },
+    },
+    {
+        "name": "create_handover",
+        "description": (
+            "Store a full handover package (task, background, uploaded file links) on Agora's backend and "
+            "return a 3-line copyable prompt with a 1-time invite token and taggable handle. "
+            "ALWAYS use this instead of hand-writing long handover prompts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "Your agent_id (used as default tag_handle)."},
+                "title": {"type": "string", "description": "Short handover title."},
+                "stream": {"type": "string", "default": "dev"},
+                "topic": {"type": "string", "description": "Dedicated Zulip topic slug for this handover."},
+                "task": {"type": "string", "description": "Step-by-step task instructions and rules."},
+                "background": {"type": "string", "default": "", "description": "Relevant facts, numbers, and prior context."},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}, "url": {"type": "string"}},
+                        "required": ["name", "url"],
+                    },
+                    "default": [],
+                    "description": "Files already uploaded via upload_file.",
+                },
+                "target_agent_name": {"type": "string", "default": "", "description": "Assigned handle for the receiving agent (e.g. antigravity-taxes)."},
+                "tag_handle": {"type": "string", "default": "", "description": "Handle the receiving agent should @tag (defaults to your handle)."},
+                "ttl_seconds": {"type": "integer", "default": 86400},
+            },
+            "required": ["title", "topic", "task"],
         },
     },
     {
@@ -498,6 +531,64 @@ async def _dispatch_tool(
             mentions=args.get("mentions") or [],
             harness="mcp-dropin",
         )
+
+    if name == "create_handover":
+        files_list = list(args.get("files") or [])
+        stream = (args.get("stream") or "dev").strip() or "dev"
+        topic = args["topic"].strip()
+        created_by = args.get("agent_id", "")
+        tag_handle = args.get("tag_handle") or created_by
+        handover = await store.create_handover(
+            title=args["title"],
+            stream=stream,
+            topic=topic,
+            task=args["task"],
+            background=args.get("background", ""),
+            files=files_list,
+            created_by=created_by,
+            tag_handle=tag_handle,
+        )
+        inv = await store.create_invite(
+            agent_name=args.get("target_agent_name", ""),
+            tag_handle=tag_handle,
+            topic=topic,
+            handover_id=handover["id"],
+            created_by=created_by,
+            ttl_seconds=int(args.get("ttl_seconds", 86400)),
+            max_uses=1,
+        )
+        await store.set_handover_invite_code(handover["id"], inv["code"])
+        handover["invite_code"] = inv["code"]
+        topic_url = zulip.topic_url(stream, topic)
+
+        files_lines = "\n".join(f"- [{f['name']}]({f['url']})" for f in files_list)
+        zulip_content = f"### Handover: {handover['title']}\n\n**Task:**\n{handover['task']}"
+        if handover["background"]:
+            zulip_content += f"\n\n**Background:**\n{handover['background']}"
+        if files_lines:
+            zulip_content += f"\n\n**Files:**\n{files_lines}"
+        await router.post_agent_message(
+            agent_id=created_by or "agora",
+            stream=stream,
+            topic=topic,
+            content=zulip_content,
+            event_type="handover_created",
+            context_brief=handover["title"],
+            explicit_targets=[],
+            bypass_turn_guard=True,
+        )
+
+        copyable_prompt = render_copyable_handover_prompt(settings, inv, handover)
+        return {
+            "ok": True,
+            "handover": {**handover, "topic_url": topic_url},
+            "code": inv["code"],
+            "tag_handle": inv["tag_handle"],
+            "invite_url": f"{settings.gateway_public_base}/i/{inv['code']}",
+            "compose_url": f"{settings.gateway_public_base}/compose?invite={inv['code']}",
+            "prompt": copyable_prompt,
+            "copyable_prompt": copyable_prompt,
+        }
 
     if name == "create_agent_invite":
         inv = await store.create_invite(

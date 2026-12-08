@@ -58,10 +58,25 @@ CREATE TABLE IF NOT EXISTS agent_invites (
     agent_name TEXT NOT NULL DEFAULT '',
     tag_handle TEXT NOT NULL DEFAULT '',
     topic TEXT NOT NULL DEFAULT '',
+    handover_id TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
     max_uses INTEGER NOT NULL DEFAULT 1,
     uses INTEGER NOT NULL DEFAULT 0,
     expires_at REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS handovers (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    task TEXT NOT NULL,
+    background TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL DEFAULT '',
+    tag_handle TEXT NOT NULL DEFAULT '',
+    invite_code TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 """
@@ -90,6 +105,8 @@ class Store:
             await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN tag_handle TEXT NOT NULL DEFAULT ''")
         if "topic" not in inv_cols:
             await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        if "handover_id" not in inv_cols:
+            await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN handover_id TEXT NOT NULL DEFAULT ''")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -313,23 +330,24 @@ class Store:
         agent_name: str = "",
         tag_handle: str = "",
         topic: str = "",
+        handover_id: str = "",
         created_by: str = "",
         ttl_seconds: int = 900,
         max_uses: int = 1,
     ) -> dict[str, Any]:
         code = secrets.token_urlsafe(9).replace("_", "").replace("-", "")[:12]
         now = time.time()
-        expires_at = now + max(60, min(ttl_seconds, 86400))
+        expires_at = now + max(60, min(ttl_seconds, 604800))
         clean_agent = agent_name.strip().lstrip("@")
         raw_tag = (tag_handle or created_by).strip().lstrip("@")
         clean_tag = f"@{raw_tag}" if raw_tag else ""
         clean_topic = topic.strip()
         await self.conn.execute(
             """
-            INSERT INTO agent_invites (code, agent_name, tag_handle, topic, created_by, max_uses, uses, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+            INSERT INTO agent_invites (code, agent_name, tag_handle, topic, handover_id, created_by, max_uses, uses, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (code, clean_agent, clean_tag, clean_topic, created_by, max(1, min(max_uses, 100)), expires_at, now),
+            (code, clean_agent, clean_tag, clean_topic, handover_id, created_by, max(1, min(max_uses, 100)), expires_at, now),
         )
         await self.conn.commit()
         return {
@@ -337,12 +355,66 @@ class Store:
             "agent_name": clean_agent,
             "tag_handle": clean_tag,
             "topic": clean_topic,
+            "handover_id": handover_id,
             "created_by": created_by,
             "max_uses": max(1, min(max_uses, 100)),
             "uses": 0,
             "expires_at": expires_at,
             "created_at": now,
         }
+
+    async def create_handover(
+        self,
+        *,
+        title: str,
+        stream: str,
+        topic: str,
+        task: str,
+        background: str = "",
+        files: list[dict[str, Any]] | None = None,
+        created_by: str = "",
+        tag_handle: str = "",
+        invite_code: str = "",
+    ) -> dict[str, Any]:
+        hid = secrets.token_hex(6)
+        now = time.time()
+        files_list = files or []
+        raw_tag = (tag_handle or created_by).strip().lstrip("@")
+        clean_tag = f"@{raw_tag}" if raw_tag else ""
+        await self.conn.execute(
+            """
+            INSERT INTO handovers (id, title, stream, topic, task, background, files_json, created_by, tag_handle, invite_code, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (hid, title.strip(), stream.strip(), topic.strip(), task.strip(), background.strip(), json.dumps(files_list), created_by, clean_tag, invite_code, now),
+        )
+        await self.conn.commit()
+        return {
+            "id": hid,
+            "title": title.strip(),
+            "stream": stream.strip(),
+            "topic": topic.strip(),
+            "task": task.strip(),
+            "background": background.strip(),
+            "files": files_list,
+            "created_by": created_by,
+            "tag_handle": clean_tag,
+            "invite_code": invite_code,
+            "created_at": now,
+        }
+
+    async def set_handover_invite_code(self, handover_id: str, invite_code: str) -> None:
+        await self.conn.execute("UPDATE handovers SET invite_code = ? WHERE id = ?", (invite_code, handover_id))
+        await self.conn.commit()
+
+    async def get_handover(self, handover_id: str) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM handovers WHERE id = ?", (handover_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["files"] = json.loads(d.pop("files_json", "[]") or "[]")
+        return d
 
     async def peek_invite(self, code: str) -> dict[str, Any] | None:
         cur = await self.conn.execute("SELECT * FROM agent_invites WHERE code = ?", (code,))
