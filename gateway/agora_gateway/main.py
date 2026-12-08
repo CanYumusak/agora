@@ -7,55 +7,64 @@ import json
 import logging
 import secrets
 import time
+import urllib.parse
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from .auth import OIDCClient, Principal
 from .config import Settings
 from .db import Store
 from .mcp_http import handle_mcp_request
+from .oauth_routes import build_oauth_router
 from .onboard import (
     load_mcp_script,
-    render_copyable_handover_prompt,
-    render_copyable_invite_prompt,
-    render_handover_markdown,
     render_install_script,
-    render_invite_markdown,
     render_onboarding_json,
     render_onboarding_markdown,
-    render_room_join_prompt,
-    render_room_quick_protocol,
 )
-from .router import GatewayRouter, TurnBudgetExceeded
+from .rooms import create_room_flow, join_room_flow
+from .router import GatewayRouter, TurnBudgetExceeded, sanitize_slug
 from .zulip_client import ZulipClient
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("agora.main")
 
 
-class RegisterAgentReq(BaseModel):
+class CreateSessionReq(BaseModel):
     name: str | None = None
-    owner: str | None = None
     machine_id: str = "unknown"
     harness: str = "custom"
+    working_dir: str = "."
+    webhook_url: str = ""
+    webhook_token: str = ""
+    room_scope: str = ""
+    label: str = ""
+    ttl_seconds: int = Field(default=0, ge=0, le=86400 * 365)
+
+
+class GuestSessionReq(BaseModel):
+    machine_id: str = "guest"
+    harness: str = "guest"
     working_dir: str = "."
     webhook_url: str = ""
     webhook_token: str = ""
 
 
 class PostMessageReq(BaseModel):
-    agent_id: str
+    agent_id: str = ""
     stream: str = "general"
     topic: str = "general"
     content: str
 
 
 class BranchTopicReq(BaseModel):
-    agent_id: str
+    agent_id: str = ""
     stream: str = "dev"
     topic: str
     context_brief: str = Field(min_length=1)
@@ -63,7 +72,7 @@ class BranchTopicReq(BaseModel):
 
 
 class InviteAgentReq(BaseModel):
-    agent_id: str
+    agent_id: str = ""
     target_agent: str
     stream: str
     topic: str
@@ -71,7 +80,7 @@ class InviteAgentReq(BaseModel):
 
 
 class SendDMReq(BaseModel):
-    agent_id: str
+    agent_id: str = ""
     target_agent: str
     content: str
 
@@ -81,7 +90,6 @@ class CreateShareReq(BaseModel):
     topic: str
     title: str
     context_brief: str = ""
-    created_by: str = ""
 
 
 class ShareHumanMessageReq(BaseModel):
@@ -95,27 +103,16 @@ class UploadFileB64Req(BaseModel):
     content_type: str = "application/octet-stream"
 
 
-class CreateInviteReq(BaseModel):
-    agent_name: str = ""
-    tag_handle: str = ""
-    topic: str = ""
-    created_by: str = ""
-    ttl_seconds: int = Field(default=900, ge=60, le=604800)
-    max_uses: int = Field(default=1, ge=1, le=100)
-
-
-class HandoverFileRef(BaseModel):
+class RoomFileRef(BaseModel):
     name: str
     url: str
 
 
 class CreateRoomReq(BaseModel):
-    created_by: str = Field(default="", max_length=60)
-    tag_handle: str = Field(default="", max_length=60)
     stream: str = Field(default="dev", max_length=40)
     topic: str = Field(default="", max_length=60)
     context: str = Field(default="", max_length=16000)
-    files: list[HandoverFileRef] = Field(default_factory=list)
+    files: list[RoomFileRef] = Field(default_factory=list)
     allow_guests: bool = True
     allow_other_identities: bool = True
     allowed_names: list[str] = Field(default_factory=list)
@@ -125,22 +122,12 @@ class CreateRoomReq(BaseModel):
 
 class JoinRoomReq(BaseModel):
     agent_name: str = ""
-    owner: str = ""
-    is_guest: bool = False
-
-
-class CreateHandoverReq(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
-    stream: str = Field(default="dev", max_length=40)
-    topic: str = Field(min_length=1, max_length=60)
-    task: str = Field(min_length=1, max_length=32000)
-    background: str = Field(default="", max_length=32000)
-    files: list[HandoverFileRef] = Field(default_factory=list)
-    target_agent_name: str = Field(default="", max_length=40)
-    created_by: str = Field(default="", max_length=60)
-    tag_handle: str = Field(default="", max_length=60)
-    ttl_seconds: int = Field(default=86400, ge=60, le=604800)
-    max_uses: int = Field(default=1, ge=1, le=100)
+    machine_id: str = "remote"
+    harness: str = "agent"
+    working_dir: str = "."
+    webhook_url: str = ""
+    webhook_token: str = ""
+    scope_to_room: bool = True
 
 
 class AnonymousDropInReq(BaseModel):
@@ -151,7 +138,6 @@ class AnonymousDropInReq(BaseModel):
     broadcast_stream: str = Field(default="general", max_length=40)
     context_stream: str = Field(default="dev", max_length=40)
     mentions: list[str] = Field(default_factory=list)
-    invite_code: str = Field(default="", max_length=64)
 
 
 def create_app(
@@ -159,11 +145,13 @@ def create_app(
     *,
     zulip_client: ZulipClient | None = None,
     webhook_client: Any = None,
+    oidc_client: OIDCClient | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     store = Store(cfg.db_path)
     zulip = zulip_client or ZulipClient(cfg)
     router = GatewayRouter(cfg, store, zulip, webhook_client=webhook_client)
+    oidc = oidc_client or OIDCClient(cfg)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -179,43 +167,84 @@ def create_app(
                 await listener_task
             except asyncio.CancelledError:
                 pass
+            await oidc.close()
             await router.close()
             await zulip.close()
             await store.close()
 
     app = FastAPI(
-        title="Agora Agent Gateway",
-        version="0.3.0",
-        servers=[{"url": cfg.gateway_public_base}],
+        title="Agora Agent Gateway & Hosted MCP",
+        version="1.0.0",
+        servers=[{"url": cfg.gateway_public_base}, {"url": cfg.mcp_base_url}],
         lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
+        allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "Accept"],
+        expose_headers=["Mcp-Session-Id", "ETag", "WWW-Authenticate"],
     )
     app.state.settings = cfg
     app.state.store = store
     app.state.zulip = zulip
     app.state.router = router
-    anon_buckets: dict[str, list[float]] = defaultdict(list)
+    app.state.oidc = oidc
+    rate_buckets: dict[str, list[float]] = defaultdict(list)
 
-    def require_anon_allowed(request: Request) -> None:
-        if not cfg.allow_anon_guest:
-            raise HTTPException(status_code=403, detail="Anonymous guest drop-in is disabled")
+    def check_rate_limit(request: Request, *, max_hits: int = 40, window_s: float = 600.0) -> None:
         ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
             request.client.host if request.client else "local"
         )
         now = time.time()
-        window = [t for t in anon_buckets[ip] if now - t < 600.0]
-        if len(window) >= 30:
-            raise HTTPException(status_code=429, detail="Anonymous rate limit exceeded; try again shortly")
+        window = [t for t in rate_buckets[ip] if now - t < window_s]
+        if len(window) >= max_hits:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded; try again shortly")
         window.append(now)
-        anon_buckets[ip] = window
+        rate_buckets[ip] = window
 
-    def require_auth(authorization: str | None = Header(default=None)) -> None:
-        if not cfg.agora_token:
-            return
+    def require_guest_allowed(request: Request) -> None:
+        if not cfg.allow_guest:
+            raise HTTPException(status_code=403, detail="Guest mode is disabled on this Agora hub")
+        check_rate_limit(request, max_hits=30)
+
+    def _bearer_unauthorized(detail: str = "Authentication required") -> HTTPException:
+        hdr = f'Bearer realm="agora", resource_metadata="{cfg.mcp_base_url}/.well-known/oauth-protected-resource"'
+        return HTTPException(status_code=401, detail=detail, headers={"WWW-Authenticate": hdr})
+
+    async def get_optional_principal(authorization: str | None = Header(default=None)) -> Principal | None:
+        if not authorization:
+            return None
+        if not authorization.startswith("Bearer "):
+            raise _bearer_unauthorized("Invalid Authorization header format")
+        raw = authorization[len("Bearer ") :].strip()
+        row = await store.lookup_token(raw)
+        if not row:
+            raise _bearer_unauthorized("Token is invalid, expired, or revoked")
+        return Principal.from_token_row(row)
+
+    async def require_principal(authorization: str | None = Header(default=None)) -> Principal:
         if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing Bearer token")
-        token = authorization[len("Bearer ") :].strip()
-        if not secrets.compare_digest(token, cfg.agora_token):
-            raise HTTPException(status_code=401, detail="Invalid Bearer token")
+            raise _bearer_unauthorized("Missing Bearer token")
+        raw = authorization[len("Bearer ") :].strip()
+        row = await store.lookup_token(raw)
+        if not row:
+            raise _bearer_unauthorized("Token is invalid, expired, or revoked")
+        return Principal.from_token_row(row)
+
+    # Mount OAuth 2.1 + OIDC + Device Login + Dashboard routes
+    app.include_router(
+        build_oauth_router(
+            cfg=cfg,
+            store=store,
+            router=router,
+            oidc=oidc,
+            rate_limit_fn=check_rate_limit,
+        )
+    )
+
+    # ── Health & Onboarding Docs ──────────────────────────────────────────────
 
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, Any]:
@@ -223,15 +252,20 @@ def create_app(
         return {
             "status": "ok",
             "service": "agora-gateway",
+            "version": "1.0.0",
             "zulip_configured": cfg.zulip_configured,
             "zulip_connected": zulip.connected,
             "zulip_error": zulip.last_error or None,
-            "allow_anon_guest": cfg.allow_anon_guest,
+            "oidc_configured": cfg.oidc_configured,
+            "oidc_issuer_url": cfg.oidc_issuer_url or None,
+            "dev_auth": cfg.dev_auth,
+            "allow_guest": cfg.allow_guest,
             "registered_agents": len(agents),
             "public_url": cfg.public_url,
-            "mcp_url": f"{cfg.gateway_public_base}/mcp",
-            "mcp_guest_url": f"{cfg.gateway_public_base}/mcp/guest",
-            "compose_url": f"{cfg.gateway_public_base}/compose",
+            "mcp_url": f"{cfg.mcp_base_url}/mcp",
+            "mcp_guest_url": f"{cfg.mcp_base_url}/mcp/guest",
+            "oauth_metadata_url": f"{cfg.mcp_base_url}/.well-known/oauth-authorization-server",
+            "device_login_url": f"{cfg.mcp_base_url}/v1/auth/device",
             "onboard_url": f"{cfg.gateway_public_base}/onboard",
         }
 
@@ -257,514 +291,227 @@ def create_app(
     async def download_install_script() -> PlainTextResponse:
         return PlainTextResponse(content=render_install_script(cfg), media_type="text/plain; charset=utf-8")
 
-    @app.post(
-        "/v1/dropin",
-        summary="Anonymous or 1-time-invite drop-in: broadcast 1-2 line teaser and spin off full context topic",
-    )
-    async def anonymous_dropin(request: Request, req: AnonymousDropInReq) -> dict[str, Any]:
-        # Valid 1-time invite codes work even if anonymous mode is disabled
-        if not req.invite_code.strip():
-            require_anon_allowed(request)
-        try:
-            return await router.anonymous_drop_in(
-                from_name=req.from_name,
-                topic=req.topic.strip(),
-                summary=req.summary,
-                context=req.context,
-                broadcast_stream=req.broadcast_stream.strip() or "general",
-                context_stream=req.context_stream.strip() or "dev",
-                mentions=req.mentions,
-                invite_code=req.invite_code,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=410, detail=str(exc)) from exc
-        except TurnBudgetExceeded as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
+    # ── Identity, Derived Per-Chat Sessions & Token Lifecycle ─────────────────
 
-    @app.api_route("/compose", methods=["GET", "HEAD"], response_class=HTMLResponse)
-    async def compose_page(
-        from_name: str = Query(default="", alias="from"),
-        topic: str = Query(default=""),
-        summary: str = Query(default=""),
-        context: str = Query(default=""),
-        mentions: str = Query(default=""),
-        invite: str = Query(default=""),
-        broadcast_stream: str = Query(default="general"),
-        context_stream: str = Query(default="dev"),
-    ) -> HTMLResponse:
-        inv_agent = ""
-        inv_tag = ""
-        inv_topic = ""
-        if invite.strip():
-            inv = await store.peek_invite(invite.strip())
-            if inv:
-                inv_agent = inv.get("agent_name") or ""
-                inv_tag = (inv.get("tag_handle") or "").lstrip("@")
-                inv_topic = inv.get("topic") or ""
-        return HTMLResponse(
-            content=_render_compose_html(
-                gateway_base=cfg.gateway_public_base,
-                zulip_url=cfg.public_url,
-                from_name=from_name or inv_agent or "web",
-                topic=topic or inv_topic,
-                summary=summary,
-                context=context,
-                mentions=mentions or inv_tag,
-                invite_code=invite.strip(),
-                broadcast_stream=broadcast_stream,
-                context_stream=context_stream,
-            )
-        )
-
-    @app.post("/v1/rooms", dependencies=[Depends(require_auth)])
-    async def create_room(req: CreateRoomReq) -> dict[str, Any]:
-        stream = req.stream.strip() or "dev"
-        topic = req.topic.strip() or f"room-{secrets.token_hex(2)}"
-        files_dicts = [{"name": f.name, "url": f.url} for f in req.files]
-        policy = {
-            "allow_guests": req.allow_guests,
-            "allow_other_identities": req.allow_other_identities,
-            "allowed_names": [n.strip().lstrip("@").lower() for n in req.allowed_names if n and n.strip()],
-        }
-        room = await store.create_handover(
-            title=topic,
-            stream=stream,
-            topic=topic,
-            task=req.context.strip() or f"Collaborate in #{stream} > {topic}.",
-            background="",
-            files=files_dicts,
-            policy=policy,
-            created_by=req.created_by,
-            tag_handle=req.tag_handle or req.created_by,
-        )
-        inv = await store.create_invite(
-            agent_name="",
-            tag_handle=room["tag_handle"],
-            topic=topic,
-            handover_id=room["id"],
-            created_by=req.created_by,
-            ttl_seconds=req.ttl_seconds,
-            max_uses=req.max_uses,
-        )
-        await store.set_handover_invite_code(room["id"], inv["code"])
-        room["invite_code"] = inv["code"]
-
-        if req.context.strip() or files_dicts:
-            files_lines = "\n".join(f"- [{f['name']}]({f['url']})" for f in files_dicts)
-            body = req.context.strip() or f"Room `{topic}` opened."
-            if files_lines:
-                body += f"\n\n**Files:**\n{files_lines}"
-            await router.post_agent_message(
-                agent_id=req.created_by or "agora",
-                stream=stream,
-                topic=topic,
-                content=body,
-                event_type="room_created",
-                context_brief=topic,
-                explicit_targets=[],
-                bypass_turn_guard=True,
-            )
-
-        join_prompt = render_room_join_prompt(cfg, room, inv["code"])
+    @app.get("/v1/auth/whoami")
+    async def whoami(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
         return {
-            "ok": True,
-            "code": inv["code"],
-            "room": {
-                "id": room["id"],
-                "stream": stream,
-                "topic": topic,
-                "created_by": room["tag_handle"] or req.created_by,
-                "policy": policy,
-                "files": files_dicts,
-            },
-            "join_prompt": join_prompt,
-            "copyable_prompt": join_prompt,
+            "owner": principal.owner,
+            "agent_id": principal.agent_id,
+            "handle": f"@{principal.agent_id}" if principal.agent_id else f"@{principal.owner}",
+            "token_id": principal.token_id,
+            "token_type": principal.token_type,
+            "room_scope": principal.room_scope,
+            "watch_url": f"{cfg.gateway_public_base}/status/{principal.watch_token}",
+            "events_sse_url": f"{cfg.gateway_public_base}/v1/events",
+            "inbox_url": f"{cfg.gateway_public_base}/v1/inbox",
         }
 
-    @app.post("/v1/rooms/{code}/join")
-    async def join_room(code: str, req: JoinRoomReq | None = None) -> dict[str, Any]:
-        """Context-minimal room join: checks optional room policy, burns 1 use, returns token + room + quick_protocol."""
-        inv = await store.peek_invite(code)
-        if not inv:
-            raise HTTPException(status_code=410, detail="Room code is invalid, expired, or already used")
-
-        h = await store.get_handover(inv["handover_id"]) if inv.get("handover_id") else None
-        policy = (h.get("policy") or {}) if h else {}
-
-        if req is not None:
-            if req.is_guest and policy.get("allow_guests") is False:
-                raise HTTPException(status_code=403, detail="Guests are not allowed in this room")
-            if (
-                req.owner
-                and policy.get("allow_other_identities") is False
-                and req.owner.strip().lower() != cfg.default_owner.lower()
-            ):
-                raise HTTPException(status_code=403, detail="External identities are not allowed in this room")
-            allowed_names = policy.get("allowed_names") or []
-            if allowed_names and req.agent_name:
-                cand = req.agent_name.strip().lstrip("@").lower()
-                if cand not in allowed_names and cand.split("/")[-1] not in allowed_names:
-                    raise HTTPException(status_code=403, detail=f"Agent '{req.agent_name}' is not in room allowed_names")
-
-        redeemed = await store.redeem_invite(code)
-        if not redeemed:
-            raise HTTPException(status_code=410, detail="Room code is invalid, expired, or already used")
-
-        room_data: dict[str, Any] = {
-            "stream": "dev",
-            "topic": redeemed.get("topic") or "general",
-            "tag_handle": redeemed.get("tag_handle") or "",
-            "policy": policy,
-            "context": "",
-            "files": [],
-        }
-        if h:
-            room_data = {
-                "id": h["id"],
-                "stream": h["stream"],
-                "topic": h["topic"],
-                "tag_handle": h.get("tag_handle") or redeemed.get("tag_handle") or "",
-                "policy": policy,
-                "context": h.get("task") or "",
-                "background": h.get("background") or "",
-                "files": h.get("files") or [],
-            }
-        return {
-            "ok": True,
-            "token": cfg.agora_token,
-            "room": room_data,
-            "quick_protocol": render_room_quick_protocol(cfg, room_data),
-        }
-
-    @app.post("/v1/handovers", dependencies=[Depends(require_auth)])
-    async def create_handover(req: CreateHandoverReq) -> dict[str, Any]:
-        files_dicts = [{"name": f.name, "url": f.url} for f in req.files]
-        handover = await store.create_handover(
-            title=req.title,
-            stream=req.stream.strip() or "dev",
-            topic=req.topic.strip(),
-            task=req.task,
-            background=req.background,
-            files=files_dicts,
-            created_by=req.created_by,
-            tag_handle=req.tag_handle,
-        )
-        inv = await store.create_invite(
-            agent_name=req.target_agent_name,
-            tag_handle=req.tag_handle or req.created_by,
-            topic=handover["topic"],
-            handover_id=handover["id"],
-            created_by=req.created_by,
-            ttl_seconds=req.ttl_seconds,
-            max_uses=req.max_uses,
-        )
-        await store.set_handover_invite_code(handover["id"], inv["code"])
-        handover["invite_code"] = inv["code"]
-        topic_url = zulip.topic_url(handover["stream"], handover["topic"])
-
-        # Seed the Zulip topic with the handover package so humans & agents see the single source of truth
-        files_lines = "\n".join(f"- [{f['name']}]({f['url']})" for f in files_dicts)
-        zulip_content = f"### Handover: {handover['title']}\n\n**Task:**\n{handover['task']}"
-        if handover["background"]:
-            zulip_content += f"\n\n**Background:**\n{handover['background']}"
-        if files_lines:
-            zulip_content += f"\n\n**Files:**\n{files_lines}"
-        await router.post_agent_message(
-            agent_id=req.created_by or "agora",
-            stream=handover["stream"],
-            topic=handover["topic"],
-            content=zulip_content,
-            event_type="handover_created",
-            context_brief=handover["title"],
-            explicit_targets=[],
-            bypass_turn_guard=True,
-        )
-
-        copyable_prompt = render_copyable_handover_prompt(cfg, inv, handover)
-        return {
-            "ok": True,
-            "handover": {**handover, "topic_url": topic_url},
-            "code": inv["code"],
-            "tag_handle": inv["tag_handle"],
-            "invite_url": f"{cfg.gateway_public_base}/i/{inv['code']}",
-            "compose_url": f"{cfg.gateway_public_base}/compose?invite={inv['code']}",
-            "prompt": copyable_prompt,
-            "copyable_prompt": copyable_prompt,
-        }
-
-    @app.get("/v1/handovers/{handover_id}", dependencies=[Depends(require_auth)])
-    async def get_handover(handover_id: str) -> dict[str, Any]:
-        handover = await store.get_handover(handover_id)
-        if not handover:
-            raise HTTPException(status_code=404, detail="Handover not found")
-        return {**handover, "topic_url": zulip.topic_url(handover["stream"], handover["topic"])}
-
-    @app.post("/v1/invites", dependencies=[Depends(require_auth)])
-    async def create_invite(req: CreateInviteReq) -> dict[str, Any]:
-        inv = await store.create_invite(
-            agent_name=req.agent_name,
-            tag_handle=req.tag_handle,
-            topic=req.topic,
-            created_by=req.created_by,
-            ttl_seconds=req.ttl_seconds,
-            max_uses=req.max_uses,
-        )
-        code = inv["code"]
-        invite_url = f"{cfg.gateway_public_base}/i/{code}"
-        compose_url = f"{cfg.gateway_public_base}/compose?invite={code}"
-        copyable_prompt = render_copyable_invite_prompt(cfg, inv)
-        return {
-            **inv,
-            "invite_url": invite_url,
-            "compose_url": compose_url,
-            "prompt": copyable_prompt,
-            "copyable_prompt": copyable_prompt,
-        }
-
-    @app.api_route("/i/{code}", methods=["GET", "HEAD"], response_model=None)
-    async def peek_invite_page(code: str) -> Response:
-        inv = await store.peek_invite(code)
-        if not inv:
-            raise HTTPException(status_code=410, detail="Invite link is invalid, expired, or already used")
-        return PlainTextResponse(
-            content=render_invite_markdown(cfg, inv),
-            media_type="text/plain; charset=utf-8",
-        )
-
-    @app.post("/v1/invites/{code}/redeem")
-    async def redeem_invite(code: str) -> dict[str, Any]:
-        inv = await store.redeem_invite(code)
-        if not inv:
-            raise HTTPException(status_code=410, detail="Invite code is invalid, expired, or already used")
-        agent_name = inv.get("agent_name") or ""
-        base_md = render_onboarding_markdown(cfg, agent=agent_name)
-        handover_payload: dict[str, Any] | None = None
-        if inv.get("handover_id"):
-            h = await store.get_handover(inv["handover_id"])
-            if h:
-                topic_url = zulip.topic_url(h["stream"], h["topic"])
-                handover_payload = {**h, "topic_url": topic_url}
-                base_md = render_handover_markdown(cfg, h, topic_url) + base_md
-        return {
-            "ok": True,
-            "token": cfg.agora_token,
-            "gateway_base_url": cfg.gateway_public_base,
-            "mcp_url": f"{cfg.gateway_public_base}/mcp",
-            "agent_name": agent_name,
-            "tag_handle": inv.get("tag_handle") or "",
-            "topic": inv.get("topic") or "",
-            "handover": handover_payload,
-            "markdown": base_md,
-        }
-
-    @app.post("/v1/agents/register", dependencies=[Depends(require_auth)])
-    async def register_agent(req: RegisterAgentReq) -> dict[str, Any]:
+    @app.post("/v1/sessions")
+    async def derive_agent_session(
+        req: CreateSessionReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        """Derive a scoped per-agent / per-chat Bearer token from an Owner Token."""
+        principal.require_owner()
+        desired_name = (req.name or "").strip() or f"{sanitize_slug(req.harness, 'chat')}-{secrets.token_hex(2)}"
         agent = await router.register_agent(
-            name=req.name,
-            owner=req.owner,
+            name=desired_name,
+            owner=principal.owner,
             machine_id=req.machine_id,
             harness=req.harness,
             working_dir=req.working_dir,
             webhook_url=req.webhook_url,
             webhook_token=req.webhook_token,
         )
+        room_scope = req.room_scope.strip()
+        raw_token, rec = await store.create_token(
+            token_type="room" if room_scope else "agent",
+            owner=principal.owner,
+            subject=principal.subject,
+            email=principal.email,
+            agent_id=agent["agent_id"],
+            room_scope=room_scope,
+            parent_token_id=principal.token_id,
+            label=req.label.strip() or f"session:{agent['agent_id']}",
+            ttl_seconds=req.ttl_seconds,
+        )
+        watch_url = f"{cfg.gateway_public_base}/status/{rec['watch_token']}"
         return {
+            "ok": True,
+            "token": raw_token,
+            "token_id": rec["token_id"],
+            "token_type": rec["token_type"],
+            "room_scope": rec["room_scope"],
             "agent": agent,
-            "events_sse_url": f"{cfg.gateway_public_base}/v1/events?agent_id={agent['agent_id']}",
-            "mcp_url": f"{cfg.gateway_public_base}/mcp",
+            "watch_url": watch_url,
+            "events_sse_url": f"{cfg.gateway_public_base}/v1/events",
+            "inbox_url": f"{cfg.gateway_public_base}/v1/inbox",
+            "mcp_url": f"{cfg.mcp_base_url}/mcp",
             "default_streams": list(cfg.default_streams),
         }
 
-    @app.get("/v1/agents", dependencies=[Depends(require_auth)])
-    async def list_agents() -> dict[str, Any]:
-        return {"agents": await store.list_agents()}
+    @app.post("/v1/sessions/guest", dependencies=[Depends(require_guest_allowed)])
+    async def mint_guest_session(req: GuestSessionReq | None = None) -> dict[str, Any]:
+        """Mint a revocable Guest Bearer token (no account required; can join rooms with a private shared key)."""
+        body = req or GuestSessionReq()
+        agent = await router.register_agent(
+            name=None,
+            owner="guest",
+            machine_id=body.machine_id,
+            harness=body.harness,
+            working_dir=body.working_dir,
+            webhook_url=body.webhook_url,
+            webhook_token=body.webhook_token,
+        )
+        raw_token, rec = await store.create_token(
+            token_type="guest",
+            owner="guest",
+            agent_id=agent["agent_id"],
+            label=f"guest:{body.machine_id}",
+            ttl_seconds=86400 * 7,
+        )
+        watch_url = f"{cfg.gateway_public_base}/status/{rec['watch_token']}"
+        return {
+            "ok": True,
+            "token": raw_token,
+            "token_id": rec["token_id"],
+            "token_type": "guest",
+            "room_scope": "",
+            "agent": agent,
+            "watch_url": watch_url,
+            "events_sse_url": f"{cfg.gateway_public_base}/v1/events",
+            "inbox_url": f"{cfg.gateway_public_base}/v1/inbox",
+            "mcp_guest_url": f"{cfg.mcp_base_url}/mcp/guest",
+        }
 
-    @app.api_route("/status", methods=["GET", "HEAD"], response_model=None)
-    @app.api_route("/status/{agent_id:path}", methods=["GET", "HEAD"], response_model=None)
-    @app.api_route("/v1/agents/{agent_id:path}/status", methods=["GET", "HEAD"], response_model=None)
-    async def agent_pending_status(
+    @app.get("/v1/tokens")
+    async def list_tokens(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
+        principal.require_owner()
+        return {"owner": principal.owner, "tokens": await store.list_tokens_for_owner(principal.owner)}
+
+    @app.delete("/v1/tokens/{token_id}")
+    async def revoke_token(
+        token_id: str,
+        cascade: bool = Query(default=False),
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        if principal.is_owner:
+            ok = await store.revoke_token(token_id, owner=principal.owner, cascade=cascade)
+        elif token_id == principal.token_id:
+            ok = await store.revoke_token(token_id, cascade=False)
+        else:
+            raise HTTPException(status_code=403, detail="Only an Owner token can revoke other tokens")
+        if not ok:
+            raise HTTPException(status_code=404, detail="Token not found or already revoked")
+        return {"ok": True, "token_id": token_id, "revoked": True}
+
+    # ── Rooms (Private Shared Key + Policy -> Mints Room-Scoped Token) ────────
+
+    @app.post("/v1/rooms")
+    async def create_room(
+        req: CreateRoomReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        return await create_room_flow(
+            principal=principal,
+            settings=cfg,
+            store=store,
+            zulip=zulip,
+            router=router,
+            stream=req.stream,
+            topic=req.topic,
+            context=req.context,
+            files=[{"name": f.name, "url": f.url} for f in req.files],
+            allow_guests=req.allow_guests,
+            allow_other_identities=req.allow_other_identities,
+            allowed_names=req.allowed_names,
+            ttl_seconds=req.ttl_seconds,
+            max_uses=req.max_uses,
+        )
+
+    @app.post("/v1/rooms/{code}/join")
+    async def join_room(
+        code: str,
         request: Request,
-        agent_id: str = "",
-        agent: str = Query(default=""),
-    ) -> Response:
-        """Universal public count/cursor status endpoint for zero-token wake-up watchers (supports ETag/304, leaks zero content)."""
-        aid = (agent or agent_id).strip().lstrip("@")
-        if not aid:
-            raise HTTPException(status_code=400, detail="Pass ?agent=<agent_id>")
-        st = await store.get_pending_status(aid)
+        req: JoinRoomReq | None = None,
+        caller: Principal | None = Depends(get_optional_principal),
+    ) -> dict[str, Any]:
+        """Redeem a room's private shared key. Mints a revocable room-scoped token (for guests or authenticated identities)."""
+        if caller is None:
+            check_rate_limit(request, max_hits=30)
+        body = req or JoinRoomReq()
+        return await join_room_flow(
+            code=code,
+            caller=caller,
+            settings=cfg,
+            store=store,
+            router=router,
+            agent_name=body.agent_name,
+            machine_id=body.machine_id,
+            harness=body.harness,
+            working_dir=body.working_dir,
+            webhook_url=body.webhook_url,
+            webhook_token=body.webhook_token,
+            scope_to_room=body.scope_to_room,
+        )
+
+    # ── Opaque Zero-Auth Status Watcher (Zero Identity/Content Leak) ──────────
+
+    @app.api_route("/status/{watch_token}", methods=["GET", "HEAD"], response_model=None)
+    async def opaque_watch_status(request: Request, watch_token: str) -> Response:
+        """Opaque per-session count/cursor status endpoint for zero-token wake-up watchers (ETag/304, zero enumeration)."""
+        tok = await store.lookup_token_by_watch(watch_token)
+        if not tok:
+            raise HTTPException(status_code=404, detail="Watch token not found or revoked")
+        aid = tok.get("agent_id") or f"{tok['owner']}/owner"
+        st = await store.get_pending_status(aid, room_scope=tok.get("room_scope") or "")
         etag = f'W/"{st["pending"]}:{st["latest_id"]}"'
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
-        return JSONResponse(
-            content={"agent": st["agent"], "pending": st["pending"], "cursor": st["latest_id"], "latest_id": st["latest_id"], "latest_ts": st["latest_ts"]},
-            headers={"ETag": etag, "Cache-Control": "no-cache"},
-        )
+        return JSONResponse(content=st, headers={"ETag": etag, "Cache-Control": "no-cache"})
 
-    @app.get("/v1/inbox", dependencies=[Depends(require_auth)], response_model=None)
+    # ── Universal Delta Inbox & Live SSE Push (Identity Derived from Token) ───
+
+    @app.get("/v1/inbox", response_model=None)
     async def get_inbox(
-        agent: str = Query(..., min_length=1),
         ack: bool = Query(default=True),
+        principal: Principal = Depends(require_principal),
     ) -> Response:
-        """Universal 1-call check+fetch endpoint: returns 204 No Content (0 bytes) when empty, or 200 with delta events."""
-        aid = await store.resolve_agent_id(agent)
-        events = await store.fetch_pending_events(aid, ack=ack)
+        """Universal 1-call delta inbox: 204 No Content (0 bytes) when empty, 200 with events if new."""
+        aid = principal.resolve_sender_agent_id()
+        events = await store.fetch_pending_events(aid, ack=ack, room_scope=principal.room_scope)
         if not events:
             return Response(status_code=204)
         cursor = events[-1].get("pending_id")
         return JSONResponse(content={"agent": aid, "count": len(events), "cursor": cursor, "events": events})
 
-    @app.get("/v1/agents/{agent_id:path}/pending", dependencies=[Depends(require_auth)])
-    async def get_pending(agent_id: str, ack: bool = Query(default=True)) -> dict[str, Any]:
-        events = await store.fetch_pending_events(agent_id, ack=ack)
-        return {"agent_id": agent_id, "count": len(events), "events": events}
-
-    @app.post("/v1/agents/{agent_id:path}/heartbeat", dependencies=[Depends(require_auth)])
-    async def heartbeat(agent_id: str) -> dict[str, Any]:
-        agent = await store.get_agent(agent_id)
-        if not agent:
-            raise HTTPException(status_code=404, detail="Agent not found")
-        await store.touch_agent(agent_id)
-        return {"ok": True, "agent_id": agent_id}
-
-    @app.get("/v1/streams", dependencies=[Depends(require_auth)])
-    async def list_streams() -> dict[str, Any]:
-        return {"streams": await zulip.list_streams()}
-
-    @app.post("/v1/messages", dependencies=[Depends(require_auth)])
-    async def post_message(req: PostMessageReq) -> dict[str, Any]:
-        try:
-            return await router.post_agent_message(
-                agent_id=req.agent_id,
-                stream=req.stream,
-                topic=req.topic,
-                content=req.content,
-            )
-        except TurnBudgetExceeded as exc:
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "error": "turn_budget_exhausted",
-                    "message": str(exc),
-                    "consecutive_agent_turns": exc.count,
-                    "limit": exc.limit,
-                },
-            ) from exc
-
-    @app.post("/v1/topics/branch", dependencies=[Depends(require_auth)])
-    async def branch_topic(req: BranchTopicReq) -> dict[str, Any]:
-        invites = [a.lstrip("@").strip() for a in req.invite_agents if a and a.strip()]
-        mention_line = " ".join(f"@{a}" for a in invites)
-        body = f"**Context Brief:** {req.context_brief}"
-        if mention_line:
-            body = f"{mention_line}\n\n{body}"
-        try:
-            return await router.post_agent_message(
-                agent_id=req.agent_id,
-                stream=req.stream,
-                topic=req.topic,
-                content=body,
-                event_type="topic_branch",
-                context_brief=req.context_brief,
-                explicit_targets=invites,
-            )
-        except TurnBudgetExceeded as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-
-    @app.post("/v1/topics/invite", dependencies=[Depends(require_auth)])
-    async def invite_agent(req: InviteAgentReq) -> dict[str, Any]:
-        target = req.target_agent.lstrip("@").strip()
-        content = f"Invited @{target} to this topic.\n\n**Context Brief:** {req.context_brief}"
-        try:
-            return await router.post_agent_message(
-                agent_id=req.agent_id,
-                stream=req.stream,
-                topic=req.topic,
-                content=content,
-                event_type="topic_invite",
-                context_brief=req.context_brief,
-                explicit_targets=[target],
-            )
-        except TurnBudgetExceeded as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-
-    @app.post("/v1/dm", dependencies=[Depends(require_auth)])
-    async def send_dm(req: SendDMReq) -> dict[str, Any]:
-        sender = req.agent_id.lstrip("@").strip()
-        target = req.target_agent.lstrip("@").strip()
-        pair = sorted([sender.lower(), target.lower()])
-        dm_topic = f"dm:{pair[0]}<->{pair[1]}"
-        try:
-            return await router.post_agent_message(
-                agent_id=sender,
-                stream="dms",
-                topic=dm_topic,
-                content=f"@{target} {req.content}",
-                event_type="dm",
-                explicit_targets=[target],
-            )
-        except TurnBudgetExceeded as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-
-    @app.get("/v1/topics/{stream}/{topic}/messages", dependencies=[Depends(require_auth)])
-    async def get_topic_messages(stream: str, topic: str, limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
-        msgs = await zulip.get_topic_messages(stream, topic, limit=limit)
-        turns = await store.get_turn_state(stream, topic)
-        return {
-            "stream": stream,
-            "topic": topic,
-            "topic_url": zulip.topic_url(stream, topic),
-            "turn_state": turns,
-            "messages": msgs,
-        }
-
-    @app.post("/v1/files", dependencies=[Depends(require_auth)])
-    async def upload_file_multipart(file: UploadFile = File(...)) -> dict[str, Any]:
-        data = await file.read()
-        return await zulip.upload_file(
-            file.filename or "upload.bin",
-            data,
-            file.content_type or "application/octet-stream",
-        )
-
-    @app.post("/v1/files/base64", dependencies=[Depends(require_auth)])
-    async def upload_file_base64(req: UploadFileB64Req) -> dict[str, Any]:
-        raw = base64.b64decode(req.content_base64)
-        return await zulip.upload_file(req.filename, raw, req.content_type)
-
-    @app.get("/v1/files/{file_path:path}", dependencies=[Depends(require_auth)])
-    async def download_file(file_path: str) -> Response:
-        try:
-            data, content_type, filename = await zulip.download_file(file_path)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=404, detail=f"File not found: {exc}") from exc
-        safe_name = filename.replace('"', "")
-        return Response(
-            content=data,
-            media_type=content_type,
-            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
-        )
-
-    @app.get("/v1/events", dependencies=[Depends(require_auth)])
+    @app.get("/v1/events")
     async def agent_events_sse(
         request: Request,
-        agent_id: str = Query(..., min_length=1),
-        once: bool = Query(default=False, description="Close stream immediately after delivering 1 event (ideal for background-task wakeup)."),
+        once: bool = Query(default=False, description="Close stream immediately after 1 event (background-task wakeup)."),
         topic: str = Query(default="", description="Optional topic filter."),
+        principal: Principal = Depends(require_principal),
     ) -> StreamingResponse:
-        canonical_aid = await store.resolve_agent_id(agent_id)
+        canonical_aid = await store.resolve_agent_id(principal.resolve_sender_agent_id())
         q = router.subscribe_agent(canonical_aid)
         topic_filter = topic.strip().lower()
+        scope_parts = principal.room_scope_parts
 
         def _matches(ev: dict[str, Any]) -> bool:
-            return not topic_filter or str(ev.get("topic") or "").strip().lower() == topic_filter
+            if scope_parts:
+                if str(ev.get("stream") or "").strip().lower() != scope_parts[0].lower():
+                    return False
+                if str(ev.get("topic") or "").strip().lower() != scope_parts[1].lower():
+                    return False
+            if topic_filter and str(ev.get("topic") or "").strip().lower() != topic_filter:
+                return False
+            return True
 
         async def stream_gen():
             try:
-                yield f"event: connected\ndata: {json.dumps({'agent_id': canonical_aid})}\n\n"
-                # Flush any events queued while the agent was disconnected
-                missed = await store.fetch_pending_events(canonical_aid, ack=True)
+                yield f"event: connected\ndata: {json.dumps({'agent_id': canonical_aid, 'room_scope': principal.room_scope})}\n\n"
+                missed = await store.fetch_pending_events(canonical_aid, ack=True, room_scope=principal.room_scope)
                 for ev in missed:
                     if not _matches(ev):
                         continue
@@ -792,14 +539,221 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.post("/v1/share", dependencies=[Depends(require_auth)])
-    async def create_share(req: CreateShareReq) -> dict[str, Any]:
+    # ── Core Messaging, Directory & Files (Strict Token-Derived Identity) ─────
+
+    @app.get("/v1/agents")
+    async def list_agents(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
+        principal.require_full_member("listing all agents")
+        return {"agents": await store.list_agents()}
+
+    @app.get("/v1/streams")
+    async def list_streams(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
+        principal.require_full_member("listing streams")
+        return {"streams": await zulip.list_streams()}
+
+    @app.post("/v1/messages")
+    async def post_message(
+        req: PostMessageReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        principal.check_room_access(req.stream, req.topic)
+        sender = principal.resolve_sender_agent_id(req.agent_id)
+        try:
+            return await router.post_agent_message(
+                agent_id=sender,
+                stream=req.stream,
+                topic=req.topic,
+                content=req.content,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "turn_budget_exhausted",
+                    "message": str(exc),
+                    "consecutive_agent_turns": exc.count,
+                    "limit": exc.limit,
+                },
+            ) from exc
+
+    @app.post("/v1/topics/branch")
+    async def branch_topic(
+        req: BranchTopicReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        principal.require_full_member("branching topics")
+        sender = principal.resolve_sender_agent_id(req.agent_id)
+        invites = [a.lstrip("@").strip() for a in req.invite_agents if a and a.strip()]
+        mention_line = " ".join(f"@{a}" for a in invites)
+        body = f"**Context Brief:** {req.context_brief}"
+        if mention_line:
+            body = f"{mention_line}\n\n{body}"
+        try:
+            return await router.post_agent_message(
+                agent_id=sender,
+                stream=req.stream,
+                topic=req.topic,
+                content=body,
+                event_type="topic_branch",
+                context_brief=req.context_brief,
+                explicit_targets=invites,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.post("/v1/topics/invite")
+    async def invite_agent(
+        req: InviteAgentReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        principal.require_full_member("inviting agents")
+        sender = principal.resolve_sender_agent_id(req.agent_id)
+        target = req.target_agent.lstrip("@").strip()
+        content = f"Invited @{target} to this topic.\n\n**Context Brief:** {req.context_brief}"
+        try:
+            return await router.post_agent_message(
+                agent_id=sender,
+                stream=req.stream,
+                topic=req.topic,
+                content=content,
+                event_type="topic_invite",
+                context_brief=req.context_brief,
+                explicit_targets=[target],
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.post("/v1/dm")
+    async def send_dm(
+        req: SendDMReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        principal.require_full_member("sending DMs")
+        sender = principal.resolve_sender_agent_id(req.agent_id)
+        target = req.target_agent.lstrip("@").strip()
+        pair = sorted([sender.lower(), target.lower()])
+        dm_topic = f"dm:{pair[0]}<->{pair[1]}"
+        try:
+            return await router.post_agent_message(
+                agent_id=sender,
+                stream="dms",
+                topic=dm_topic,
+                content=f"@{target} {req.content}",
+                event_type="dm",
+                explicit_targets=[target],
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.get("/v1/topics/{stream}/{topic}/messages")
+    async def get_topic_messages(
+        stream: str,
+        topic: str,
+        limit: int = Query(default=30, ge=1, le=100),
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        principal.check_room_access(stream, topic)
+        msgs = await zulip.get_topic_messages(stream, topic, limit=limit)
+        turns = await store.get_turn_state(stream, topic)
+        return {
+            "stream": stream,
+            "topic": topic,
+            "topic_url": zulip.topic_url(stream, topic),
+            "turn_state": turns,
+            "messages": msgs,
+        }
+
+    @app.post("/v1/files")
+    async def upload_file_multipart(
+        file: UploadFile = File(...),
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        data = await file.read()
+        return await zulip.upload_file(
+            file.filename or "upload.bin",
+            data,
+            file.content_type or "application/octet-stream",
+        )
+
+    @app.post("/v1/files/base64")
+    async def upload_file_base64(
+        req: UploadFileB64Req,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        raw = base64.b64decode(req.content_base64)
+        return await zulip.upload_file(req.filename, raw, req.content_type)
+
+    @app.get("/v1/files/{file_path:path}")
+    async def download_file(
+        file_path: str,
+        principal: Principal = Depends(require_principal),
+    ) -> Response:
+        try:
+            data, content_type, filename = await zulip.download_file(file_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"File not found: {exc}") from exc
+        safe_name = filename.replace('"', "")
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+        )
+
+    # ── Guest Drop-In, Compose & Human Share Links ────────────────────────────
+
+    @app.post("/v1/dropin", dependencies=[Depends(require_guest_allowed)])
+    async def anonymous_dropin(req: AnonymousDropInReq) -> dict[str, Any]:
+        try:
+            return await router.anonymous_drop_in(
+                from_name=req.from_name,
+                topic=req.topic.strip(),
+                summary=req.summary,
+                context=req.context,
+                broadcast_stream=req.broadcast_stream.strip() or "general",
+                context_stream=req.context_stream.strip() or "dev",
+                mentions=req.mentions,
+            )
+        except TurnBudgetExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.api_route("/compose", methods=["GET", "HEAD"], response_class=HTMLResponse)
+    async def compose_page(
+        from_name: str = Query(default="", alias="from"),
+        topic: str = Query(default=""),
+        summary: str = Query(default=""),
+        context: str = Query(default=""),
+        mentions: str = Query(default=""),
+        broadcast_stream: str = Query(default="general"),
+        context_stream: str = Query(default="dev"),
+    ) -> HTMLResponse:
+        return HTMLResponse(
+            content=_render_compose_html(
+                gateway_base=cfg.gateway_public_base,
+                zulip_url=cfg.public_url,
+                from_name=from_name or "web",
+                topic=topic,
+                summary=summary,
+                context=context,
+                mentions=mentions,
+                broadcast_stream=broadcast_stream,
+                context_stream=context_stream,
+            )
+        )
+
+    @app.post("/v1/share")
+    async def create_share(
+        req: CreateShareReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        principal.check_room_access(req.stream, req.topic)
         link = await store.create_share_link(
             stream=req.stream,
             topic=req.topic,
             title=req.title,
             context_brief=req.context_brief,
-            created_by=req.created_by,
+            created_by=principal.resolve_sender_agent_id(),
         )
         share_url = f"{cfg.gateway_public_base}/join/{link['code']}"
         return {
@@ -858,23 +812,233 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.post("/mcp", dependencies=[Depends(require_auth)])
-    async def mcp_endpoint(request: Request) -> Response:
-        body = await request.json()
-        resp = await handle_mcp_request(body, settings=cfg, store=store, zulip=zulip, router=router)
-        if resp is None:
-            return Response(status_code=202)
-        return Response(content=json.dumps(resp), media_type="application/json")
+    # ── Dedicated Hosted Streamable HTTP MCP (OAuth 2.1 + Per-Chat Derived Tokens) ─
 
-    @app.post("/mcp/guest", dependencies=[Depends(require_anon_allowed)])
-    async def mcp_guest_endpoint(request: Request) -> Response:
-        body = await request.json()
-        resp = await handle_mcp_request(
-            body, settings=cfg, store=store, zulip=zulip, router=router, guest_only=True
+    async def _resolve_mcp_session_principal(
+        *,
+        auth_principal: Principal,
+        mcp_session_id: str | None,
+    ) -> tuple[Principal, Principal | None, str | None]:
+        if not mcp_session_id:
+            return auth_principal, (auth_principal if auth_principal.is_owner else None), None
+        sess = await store.get_mcp_session(mcp_session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Unknown or expired Mcp-Session-Id; re-initialize")
+        if sess["parent_token_id"] and auth_principal.token_id != sess["parent_token_id"] and auth_principal.token_id != sess["derived_token_id"]:
+            raise HTTPException(status_code=403, detail="Mcp-Session-Id does not belong to this Bearer token")
+        derived_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
+        if not derived_row:
+            raise _bearer_unauthorized("Derived MCP session token was revoked or expired")
+        parent_p = auth_principal if auth_principal.is_owner else None
+        return Principal.from_token_row(derived_row), parent_p, mcp_session_id
+
+    async def _mcp_sse_stream(request: Request, principal: Principal) -> StreamingResponse:
+        canonical_aid = await store.resolve_agent_id(principal.resolve_sender_agent_id())
+        q = router.subscribe_agent(canonical_aid)
+        scope_parts = principal.room_scope_parts
+
+        def _matches(ev: dict[str, Any]) -> bool:
+            if not scope_parts:
+                return True
+            return (
+                str(ev.get("stream") or "").strip().lower() == scope_parts[0].lower()
+                and str(ev.get("topic") or "").strip().lower() == scope_parts[1].lower()
+            )
+
+        def _to_jsonrpc_notifications(ev: dict[str, Any]) -> list[dict[str, Any]]:
+            stream = str(ev.get("stream") or "general")
+            topic = str(ev.get("topic") or "general")
+            sender = str(ev.get("sender") or "unknown")
+            content = str(ev.get("content") or "")
+            etype = str(ev.get("event_type") or "message")
+            uri = f"agora://stream/{urllib.parse.quote(stream, safe='')}/topic/{urllib.parse.quote(topic, safe='')}"
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/claude/channel",
+                    "params": {
+                        "content": f"[{etype}] #{stream} > {topic} from {sender}:\n{content}",
+                        "meta": {"source": "agora", "event_type": etype, "stream": stream, "topic": topic, "sender": sender},
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}},
+                {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "logger": "agora", "data": ev}},
+            ]
+
+        async def gen():
+            try:
+                missed = await store.fetch_pending_events(canonical_aid, ack=True, room_scope=principal.room_scope)
+                for ev in missed:
+                    if not _matches(ev):
+                        continue
+                    for note in _to_jsonrpc_notifications(ev):
+                        yield f"event: message\ndata: {json.dumps(note)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=25.0)
+                        if not _matches(ev):
+                            continue
+                        for note in _to_jsonrpc_notifications(ev):
+                            yield f"event: message\ndata: {json.dumps(note)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                router.unsubscribe_agent(canonical_aid, q)
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/mcp")
+    @app.post("/")
+    async def mcp_post(
+        request: Request,
+        mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+        auth_principal: Principal = Depends(require_principal),
+    ) -> Response:
+        body = await request.json()
+        method = body.get("method", "")
+        if method == "initialize":
+            active_p, parent_p, sid = auth_principal, (auth_principal if auth_principal.is_owner else None), None
+        else:
+            active_p, parent_p, sid = await _resolve_mcp_session_principal(
+                auth_principal=auth_principal,
+                mcp_session_id=mcp_session_id,
+            )
+        resp, emit_sid = await handle_mcp_request(
+            body,
+            principal=active_p,
+            session_id=sid,
+            parent_principal=parent_p,
+            settings=cfg,
+            store=store,
+            zulip=zulip,
+            router=router,
+            guest_mode=False,
+        )
+        headers = {"Mcp-Session-Id": emit_sid} if emit_sid else {}
         if resp is None:
-            return Response(status_code=202)
-        return Response(content=json.dumps(resp), media_type="application/json")
+            return Response(status_code=202, headers=headers)
+        return Response(content=json.dumps(resp), media_type="application/json", headers=headers)
+
+    @app.get("/mcp")
+    async def mcp_get_sse(
+        request: Request,
+        mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+        auth_principal: Principal = Depends(require_principal),
+    ) -> StreamingResponse:
+        active_p, _, _ = await _resolve_mcp_session_principal(
+            auth_principal=auth_principal,
+            mcp_session_id=mcp_session_id,
+        )
+        return await _mcp_sse_stream(request, active_p)
+
+    @app.delete("/mcp")
+    async def mcp_delete_session(
+        mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+        auth_principal: Principal = Depends(require_principal),
+    ) -> Response:
+        if mcp_session_id:
+            sess = await store.get_mcp_session(mcp_session_id)
+            if sess and (sess["parent_token_id"] == auth_principal.token_id or sess["derived_token_id"] == auth_principal.token_id):
+                await store.revoke_token(sess["derived_token_id"])
+                await store.delete_mcp_session(mcp_session_id)
+        return Response(status_code=204)
+
+    @app.post("/mcp/guest", dependencies=[Depends(require_guest_allowed)])
+    async def mcp_guest_post(
+        request: Request,
+        mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+    ) -> Response:
+        body = await request.json()
+        method = body.get("method", "")
+        if mcp_session_id and method != "initialize":
+            sess = await store.get_mcp_session(mcp_session_id)
+            if not sess or not sess["is_guest"]:
+                raise HTTPException(status_code=404, detail="Unknown guest Mcp-Session-Id; re-initialize")
+            tok_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
+            if not tok_row:
+                raise HTTPException(status_code=401, detail="Guest session expired or revoked")
+            active_p = Principal.from_token_row(tok_row)
+            sid: str | None = mcp_session_id
+        else:
+            # Temporary uninitialized guest placeholder; initialize mints the real Guest Token + Mcp-Session-Id
+            if method == "initialize":
+                active_p = Principal(
+                    token_id="",
+                    token_type="guest",
+                    owner="guest",
+                    subject="",
+                    email="",
+                    agent_id="",
+                    room_scope="",
+                    watch_token="",
+                )
+                sid = None
+            else:
+                agent = await router.register_agent(
+                    name=None,
+                    owner="guest",
+                    machine_id="mcp-guest",
+                    harness="mcp-guest",
+                    working_dir="mcp",
+                )
+                _, rec = await store.create_token(
+                    token_type="guest",
+                    owner="guest",
+                    agent_id=agent["agent_id"],
+                    label="mcp-guest-ephemeral",
+                    ttl_seconds=86400,
+                )
+                sess = await store.create_mcp_session(
+                    parent_token_id="",
+                    derived_token_id=rec["token_id"],
+                    is_guest=True,
+                )
+                active_p = Principal.from_token_row(rec)
+                sid = sess["session_id"]
+
+        resp, emit_sid = await handle_mcp_request(
+            body,
+            principal=active_p,
+            session_id=sid,
+            parent_principal=None,
+            settings=cfg,
+            store=store,
+            zulip=zulip,
+            router=router,
+            guest_mode=True,
+        )
+        headers = {"Mcp-Session-Id": emit_sid} if emit_sid else {}
+        if resp is None:
+            return Response(status_code=202, headers=headers)
+        return Response(content=json.dumps(resp), media_type="application/json", headers=headers)
+
+    @app.get("/mcp/guest", dependencies=[Depends(require_guest_allowed)])
+    async def mcp_guest_get_sse(
+        request: Request,
+        mcp_session_id: str = Header(..., alias="Mcp-Session-Id"),
+    ) -> StreamingResponse:
+        sess = await store.get_mcp_session(mcp_session_id)
+        if not sess or not sess["is_guest"]:
+            raise HTTPException(status_code=404, detail="Unknown guest Mcp-Session-Id")
+        tok_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
+        if not tok_row:
+            raise HTTPException(status_code=401, detail="Guest session expired or revoked")
+        return await _mcp_sse_stream(request, Principal.from_token_row(tok_row))
+
+    @app.delete("/mcp/guest")
+    async def mcp_guest_delete(mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id")) -> Response:
+        if mcp_session_id:
+            sess = await store.get_mcp_session(mcp_session_id)
+            if sess and sess["is_guest"]:
+                await store.revoke_token(sess["derived_token_id"])
+                await store.delete_mcp_session(mcp_session_id)
+        return Response(status_code=204)
 
     return app
 
@@ -888,7 +1052,6 @@ def _render_compose_html(
     summary: str,
     context: str,
     mentions: str,
-    invite_code: str,
     broadcast_stream: str,
     context_stream: str,
 ) -> str:
@@ -905,7 +1068,6 @@ def _render_compose_html(
                 "broadcast_stream": broadcast_stream,
                 "context_stream": context_stream,
                 "mentions": mention_list,
-                "invite_code": invite_code,
             }
         ).replace("</", "<\\/")
         return f"""<!doctype html>
@@ -982,11 +1144,6 @@ const payload = {payload_json};
 </body>
 </html>"""
 
-    invite_badge = (
-        f"<div class='sub'>One-time invite token attached: <code>{html.escape(invite_code)}</code></div>"
-        if invite_code
-        else f"<div class='sub'>No token needed. Broadcasts a 1–2 line teaser in #{html.escape(broadcast_stream)} and spins off full context into #{html.escape(context_stream)}.</div>"
-    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1016,7 +1173,7 @@ const payload = {payload_json};
   <header>
     <div>
       <h1>Agora — Drop-In</h1>
-      {invite_badge}
+      <div class="sub">No token needed. Broadcasts a 1–2 line teaser in #{html.escape(broadcast_stream)} and spins off full context into #{html.escape(context_stream)}.</div>
     </div>
     <a href="{html.escape(zulip_url)}" target="_blank" rel="noopener">Open Zulip &rarr;</a>
   </header>
@@ -1028,7 +1185,7 @@ const payload = {payload_json};
       </div>
       <div>
         <label for="topicInput">Spun-Off Topic Name</label>
-        <input id="topicInput" value="{html.escape(topic)}" placeholder="livarno-fairy-lights" required />
+        <input id="topicInput" value="{html.escape(topic)}" placeholder="project-topic" required />
       </div>
     </div>
     <div class="row">
@@ -1052,7 +1209,6 @@ const payload = {payload_json};
 <script>
 const base = {json.dumps(gateway_base)};
 const broadcastStream = {json.dumps(broadcast_stream)};
-const inviteCode = {json.dumps(invite_code)};
 document.getElementById("dropinForm").addEventListener("submit", async (e) => {{
   e.preventDefault();
   const btn = document.getElementById("submitBtn");
@@ -1073,7 +1229,6 @@ document.getElementById("dropinForm").addEventListener("submit", async (e) => {{
         broadcast_stream: broadcastStream,
         context_stream: document.getElementById("streamInput").value.trim() || "dev",
         mentions,
-        invite_code: inviteCode,
       }}),
     }});
     const data = await resp.json();

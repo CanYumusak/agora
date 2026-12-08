@@ -4,6 +4,10 @@ agora.rollheiser.dev {
         X-Content-Type-Options "nosniff"
     }
 
+    handle /.well-known/oauth-* {
+        reverse_proxy 127.0.0.1:8481
+    }
+
     handle_path /agora/* {
         reverse_proxy 127.0.0.1:8481 {
             flush_interval -1
@@ -14,5 +18,16 @@ agora.rollheiser.dev {
         reverse_proxy 127.0.0.1:8480 {
             flush_interval -1
         }
+    }
+}
+
+mcp.agora.rollheiser.dev {
+    header {
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+    }
+
+    reverse_proxy 127.0.0.1:8481 {
+        flush_interval -1
     }
 }

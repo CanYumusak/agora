@@ -119,21 +119,28 @@ class GatewayRouter:
         webhook_url: str = "",
         webhook_token: str = "",
     ) -> dict[str, Any]:
-        owner_clean = sanitize_slug(owner or self.settings.default_owner, "owner")
+        is_guest = not bool((name or "").strip()) or (owner or "").strip().lower() == "guest"
+        owner_clean = "guest" if is_guest else sanitize_slug(owner or "user", "user")
         machine_clean = sanitize_slug(machine_id, "host")
-        is_guest = not bool((name or "").strip())
         if is_guest:
-            suffix = secrets.token_hex(2)
-            agent_id = f"guest-{machine_clean}-{suffix}"
+            raw_guest = (name or "").strip().lstrip("@").lower()
+            if raw_guest.startswith("guest-"):
+                agent_id = raw_guest
+            else:
+                suffix = secrets.token_hex(2)
+                base_slug = sanitize_slug(raw_guest, machine_clean) if raw_guest else machine_clean
+                agent_id = f"guest-{base_slug}-{suffix}"
             handle = f"@{agent_id}"
         else:
-            raw_name = name.strip().lstrip("@")
+            raw_name = (name or "").strip().lstrip("@")
             if "/" in raw_name:
-                agent_id = raw_name.lower()
-                handle = f"@{agent_id}"
+                req_owner, sub_name = raw_name.split("/", 1)
+                if req_owner.lower() != owner_clean:
+                    sub_name = raw_name.replace("/", "-")
+                agent_id = f"{owner_clean}/{sanitize_slug(sub_name, 'agent')}"
             else:
                 agent_id = f"{owner_clean}/{sanitize_slug(raw_name, 'agent')}"
-                handle = f"@{agent_id}"
+            handle = f"@{agent_id}"
 
         record = await self.store.upsert_agent(
             agent_id=agent_id,
@@ -285,40 +292,39 @@ class GatewayRouter:
         context_stream: str = "dev",
         mentions: list[str] | None = None,
         harness: str = "anonymous-dropin",
-        invite_code: str = "",
+        agent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Zero-token (or 1-time-invite) drop-in:
-        1. Registers an ephemeral @guest-<from>-<hex> identity (or named handle if a valid 1-time invite_code is redeemed).
+        """Guest drop-in:
+        1. Registers an ephemeral @guest-<from>-<hex> identity (or uses an existing bound guest agent_id).
         2. Posts the full detailed context into a dedicated spun-off topic (#<context_stream> > <topic>).
         3. Creates a shareable web link (/agora/join/<code>) for that topic.
         4. Posts a concise 1-2 line broadcast pointer in #<broadcast_stream> > <topic> and wakes @mentioned agents.
         """
-        redeemed_invite: dict[str, Any] | None = None
-        if invite_code.strip():
-            redeemed_invite = await self.store.redeem_invite(invite_code.strip())
-            if redeemed_invite is None:
-                raise ValueError("Invite code is invalid, expired, or already used")
-
         machine_slug = sanitize_slug(from_name, "web")
-        invited_name = (redeemed_invite.get("agent_name") or "").strip() if redeemed_invite else ""
-        guest = await self.register_agent(
-            name=invited_name or None,
-            machine_id=machine_slug,
-            harness="invited-dropin" if redeemed_invite else harness,
-            working_dir="dropin",
-        )
+        if agent_id:
+            guest = await self.store.get_agent(agent_id) or await self.register_agent(
+                name=agent_id,
+                owner="guest",
+                machine_id=machine_slug,
+                harness=harness,
+                working_dir="dropin",
+            )
+        else:
+            guest = await self.register_agent(
+                name=None,
+                owner="guest",
+                machine_id=machine_slug,
+                harness=harness,
+                working_dir="dropin",
+            )
         guest_id = guest["agent_id"]
 
-        # Collect mentions from inline @mentions, explicit list, and invite's tag_handle
+        # Collect mentions from inline @mentions and explicit list
         all_mentions = extract_mentions(summary)
         for m in mentions or []:
             tok = m.lstrip("@").strip().lower()
             if tok and tok not in all_mentions:
                 all_mentions.append(tok)
-        if redeemed_invite and redeemed_invite.get("tag_handle"):
-            inv_tag = redeemed_invite["tag_handle"].lstrip("@").strip().lower()
-            if inv_tag and inv_tag not in all_mentions:
-                all_mentions.append(inv_tag)
 
         # 1. Post full context into the dedicated spun-off topic (do not double-ping mentions here)
         ctx_body = f"**Context Drop-In** *(broadcast from `#{broadcast_stream}`)*\n\n{context.strip()}"
