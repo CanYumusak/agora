@@ -262,23 +262,24 @@ def test_offline_pending_queue_for_missed_mentions(client):
     assert r.status_code == 200
     assert any(d["transport"] == "pending_queue" and d["target"] == "can/bob" for d in r.json()["deliveries"])
 
-    # Public zero-auth count-only status shows pending=1 without leaking message text
-    st = c.get("/status/can/bob")
+    # Public zero-auth universal status shows pending=1 with ETag/304 without leaking message text
+    st = c.get("/status?agent=can/bob")
     assert st.status_code == 200
     assert st.json()["pending"] == 1
-    assert st.json()["latest_id"] is not None
+    assert st.json()["cursor"] is not None
     assert "please review" not in st.text
+    etag = st.headers["etag"]
+    assert c.get("/status?agent=can/bob", headers={"If-None-Match": etag}).status_code == 304
 
-    # Bob drains missed events on reconnect
-    pending = c.get("/v1/agents/can/bob/pending", headers=AUTH)
-    assert pending.status_code == 200
-    assert pending.json()["count"] == 1
-    assert "please review" in pending.json()["events"][0]["content"]
+    # Universal 1-call /v1/inbox returns 200 with delta events and marks delivered
+    inbox = c.get("/v1/inbox?agent=can/bob", headers=AUTH)
+    assert inbox.status_code == 200
+    assert inbox.json()["count"] == 1
+    assert "please review" in inbox.json()["events"][0]["content"]
 
-    # Second call is empty and public status drops back to 0
-    again = c.get("/v1/agents/can/bob/pending", headers=AUTH)
-    assert again.json()["count"] == 0
-    assert c.get("/status/can/bob").json()["pending"] == 0
+    # Second call returns 204 No Content (0 bytes) and public status drops back to 0
+    assert c.get("/v1/inbox?agent=can/bob", headers=AUTH).status_code == 204
+    assert c.get("/status?agent=can/bob").json()["pending"] == 0
 
 
 def test_quick_onboarding_assets_and_one_time_invites(client):

@@ -591,11 +591,39 @@ def create_app(
     async def list_agents() -> dict[str, Any]:
         return {"agents": await store.list_agents()}
 
-    @app.api_route("/status/{agent_id:path}", methods=["GET", "HEAD"])
-    @app.api_route("/v1/agents/{agent_id:path}/status", methods=["GET", "HEAD"])
-    async def agent_pending_status(agent_id: str) -> dict[str, Any]:
-        """Public count-only status endpoint for zero-token wake-up watchers (no auth, leaks zero content)."""
-        return await store.get_pending_status(agent_id)
+    @app.api_route("/status", methods=["GET", "HEAD"], response_model=None)
+    @app.api_route("/status/{agent_id:path}", methods=["GET", "HEAD"], response_model=None)
+    @app.api_route("/v1/agents/{agent_id:path}/status", methods=["GET", "HEAD"], response_model=None)
+    async def agent_pending_status(
+        request: Request,
+        agent_id: str = "",
+        agent: str = Query(default=""),
+    ) -> Response:
+        """Universal public count/cursor status endpoint for zero-token wake-up watchers (supports ETag/304, leaks zero content)."""
+        aid = (agent or agent_id).strip().lstrip("@")
+        if not aid:
+            raise HTTPException(status_code=400, detail="Pass ?agent=<agent_id>")
+        st = await store.get_pending_status(aid)
+        etag = f'W/"{st["pending"]}:{st["latest_id"]}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return JSONResponse(
+            content={"agent": aid, "pending": st["pending"], "cursor": st["latest_id"], "latest_id": st["latest_id"], "latest_ts": st["latest_ts"]},
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
+
+    @app.get("/v1/inbox", dependencies=[Depends(require_auth)], response_model=None)
+    async def get_inbox(
+        agent: str = Query(..., min_length=1),
+        ack: bool = Query(default=True),
+    ) -> Response:
+        """Universal 1-call check+fetch endpoint: returns 204 No Content (0 bytes) when empty, or 200 with delta events."""
+        aid = agent.strip().lstrip("@")
+        events = await store.fetch_pending_events(aid, ack=ack)
+        if not events:
+            return Response(status_code=204)
+        cursor = events[-1].get("pending_id")
+        return JSONResponse(content={"agent": aid, "count": len(events), "cursor": cursor, "events": events})
 
     @app.get("/v1/agents/{agent_id:path}/pending", dependencies=[Depends(require_auth)])
     async def get_pending(agent_id: str, ack: bool = Query(default=True)) -> dict[str, Any]:
