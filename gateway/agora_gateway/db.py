@@ -241,6 +241,28 @@ class Store:
         row = await cur.fetchone()
         return int(row["n"]) if row else 0
 
+    async def get_pending_status(self, agent_id: str) -> dict[str, Any]:
+        """Count-only status for zero-token wake-up watchers (leaks zero message content)."""
+        from datetime import datetime, timezone
+
+        cur = await self.conn.execute(
+            """
+            SELECT COUNT(*) AS pending, MAX(id) AS latest_id, MAX(created_at) AS latest_ts
+            FROM pending_events
+            WHERE agent_id = ? AND delivered = 0
+            """,
+            (agent_id.lower(),),
+        )
+        row = await cur.fetchone()
+        pending = int(row["pending"]) if row and row["pending"] else 0
+        latest_id = int(row["latest_id"]) if row and row["latest_id"] is not None else None
+        latest_ts = (
+            datetime.fromtimestamp(float(row["latest_ts"]), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if row and row["latest_ts"] is not None
+            else None
+        )
+        return {"pending": pending, "latest_id": latest_id, "latest_ts": latest_ts}
+
     async def get_turn_state(self, stream: str, topic: str) -> dict[str, Any]:
         cur = await self.conn.execute(
             "SELECT * FROM topic_turns WHERE stream = ? AND topic = ?",

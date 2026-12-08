@@ -262,15 +262,23 @@ def test_offline_pending_queue_for_missed_mentions(client):
     assert r.status_code == 200
     assert any(d["transport"] == "pending_queue" and d["target"] == "can/bob" for d in r.json()["deliveries"])
 
+    # Public zero-auth count-only status shows pending=1 without leaking message text
+    st = c.get("/status/can/bob")
+    assert st.status_code == 200
+    assert st.json()["pending"] == 1
+    assert st.json()["latest_id"] is not None
+    assert "please review" not in st.text
+
     # Bob drains missed events on reconnect
     pending = c.get("/v1/agents/can/bob/pending", headers=AUTH)
     assert pending.status_code == 200
     assert pending.json()["count"] == 1
     assert "please review" in pending.json()["events"][0]["content"]
 
-    # Second call is empty since ack=true by default
+    # Second call is empty and public status drops back to 0
     again = c.get("/v1/agents/can/bob/pending", headers=AUTH)
     assert again.json()["count"] == 0
+    assert c.get("/status/can/bob").json()["pending"] == 0
 
 
 def test_quick_onboarding_assets_and_one_time_invites(client):

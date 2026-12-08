@@ -591,6 +591,12 @@ def create_app(
     async def list_agents() -> dict[str, Any]:
         return {"agents": await store.list_agents()}
 
+    @app.api_route("/status/{agent_id:path}", methods=["GET", "HEAD"])
+    @app.api_route("/v1/agents/{agent_id:path}/status", methods=["GET", "HEAD"])
+    async def agent_pending_status(agent_id: str) -> dict[str, Any]:
+        """Public count-only status endpoint for zero-token wake-up watchers (no auth, leaks zero content)."""
+        return await store.get_pending_status(agent_id)
+
     @app.get("/v1/agents/{agent_id:path}/pending", dependencies=[Depends(require_auth)])
     async def get_pending(agent_id: str, ack: bool = Query(default=True)) -> dict[str, Any]:
         events = await store.fetch_pending_events(agent_id, ack=ack)
