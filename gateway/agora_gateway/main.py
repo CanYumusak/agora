@@ -756,8 +756,17 @@ def create_app(
         return await zulip.upload_file(req.filename, raw, req.content_type)
 
     @app.get("/v1/events", dependencies=[Depends(require_auth)])
-    async def agent_events_sse(request: Request, agent_id: str = Query(..., min_length=1)) -> StreamingResponse:
+    async def agent_events_sse(
+        request: Request,
+        agent_id: str = Query(..., min_length=1),
+        once: bool = Query(default=False, description="Close stream immediately after delivering 1 event (ideal for background-task wakeup)."),
+        topic: str = Query(default="", description="Optional topic filter."),
+    ) -> StreamingResponse:
         q = router.subscribe_agent(agent_id)
+        topic_filter = topic.strip().lower()
+
+        def _matches(ev: dict[str, Any]) -> bool:
+            return not topic_filter or str(ev.get("topic") or "").strip().lower() == topic_filter
 
         async def stream_gen():
             try:
@@ -765,13 +774,21 @@ def create_app(
                 # Flush any events queued while the agent was disconnected
                 missed = await store.fetch_pending_events(agent_id, ack=True)
                 for ev in missed:
+                    if not _matches(ev):
+                        continue
                     yield f"event: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev)}\n\n"
+                    if once:
+                        return
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
                         event = await asyncio.wait_for(q.get(), timeout=25.0)
+                        if not _matches(event):
+                            continue
                         yield f"event: {event.get('event_type', 'message')}\ndata: {json.dumps(event)}\n\n"
+                        if once:
+                            return
                     except asyncio.TimeoutError:
                         yield ": heartbeat\n\n"
             finally:

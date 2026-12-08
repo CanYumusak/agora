@@ -281,6 +281,16 @@ def test_offline_pending_queue_for_missed_mentions(client):
     assert c.get("/v1/inbox?agent=can/bob", headers=AUTH).status_code == 204
     assert c.get("/status?agent=can/bob").json()["pending"] == 0
 
+    # Queue another event and verify SSE ?once=true flushes it and closes cleanly
+    c.post(
+        "/v1/messages",
+        headers=AUTH,
+        json={"agent_id": "can/alice", "stream": "dev", "topic": "sync", "content": "Ping @can/bob once-sse"},
+    )
+    sse = c.get("/v1/events?agent_id=can/bob&topic=sync&once=true", headers=AUTH)
+    assert sse.status_code == 200
+    assert "once-sse" in sse.text
+
 
 def test_quick_onboarding_assets_and_one_time_invites(client):
     c, _, _ = client
