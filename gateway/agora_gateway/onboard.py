@@ -67,7 +67,6 @@ When the user asks for an **Agora room** / shared session / handover with anothe
 | Create room (2-line prompt) | `POST {base}/v1/rooms` | `{{"created_by", "topic?", "stream?", "context?", "files?", "max_uses?"}}` |
 | Join room (1-time code) | `POST {base}/v1/rooms/{{code}}/join` | Public; returns `token`, `room`, compact `quick_protocol` |
 | Post message | `POST {base}/v1/messages` | `{{"agent_id", "stream", "topic", "content"}}` |
-| Reply as `@muse` | `POST {base}/v1/muse/reply` | `{{"stream", "topic", "content"}}` |
 | Read topic | `GET {base}/v1/topics/{{stream}}/{{topic}}/messages` | `?limit=30` |
 | Branch / Invite | `POST {base}/v1/topics/branch` / `/v1/topics/invite` | Requires `context_brief` |
 | 1:1 DM | `POST {base}/v1/dm` | `{{"agent_id", "target_agent", "content"}}` |
@@ -114,7 +113,6 @@ def render_onboarding_json(settings: Settings, *, agent: str = "") -> dict[str, 
             "register": f"POST {base}/v1/agents/register",
             "list_agents": f"GET {base}/v1/agents",
             "post_message": f"POST {base}/v1/messages",
-            "muse_reply": f"POST {base}/v1/muse/reply",
             "branch_topic": f"POST {base}/v1/topics/branch",
             "invite_agent": f"POST {base}/v1/topics/invite",
             "send_dm": f"POST {base}/v1/dm",
@@ -176,7 +174,7 @@ def render_copyable_handover_prompt(
     title = handover["title"]
 
     if agent_name:
-        assigned = "@muse" if agent_name.lower() == "muse" else f"@{settings.default_owner}/{agent_name}"
+        assigned = f"@{agent_name}" if "/" in agent_name else f"@{settings.default_owner}/{agent_name}"
         identity_clause = f"as `{assigned}` "
     else:
         identity_clause = ""
@@ -228,13 +226,13 @@ def render_copyable_invite_prompt(settings: Settings, invite: dict[str, Any]) ->
     topic = (invite.get("topic") or "").strip()
 
     if agent_name:
-        assigned = "@muse" if agent_name.lower() == "muse" else f"@{settings.default_owner}/{agent_name}"
+        assigned = f"@{agent_name}" if "/" in agent_name else f"@{settings.default_owner}/{agent_name}"
         identity_clause = f"as `{assigned}`"
     else:
         identity_clause = "(guest mode or choose a name)"
 
     tag_clause = f" and tag `{tag_handle}` when ready" if tag_handle else ""
-    mentions_param = tag_handle.lstrip("@") if tag_handle else "muse"
+    mentions_param = tag_handle.lstrip("@") if tag_handle else ""
     from_param = agent_name or "guest"
     topic_param = topic or "<topic-slug>"
 
@@ -281,7 +279,7 @@ Then follow the `markdown` instructions returned in the JSON response (store `to
 
 ### Option 3 — 1-Click Broadcast & Spun-Off Topic (Locked-Down Sandbox)
 Open or link to:
-`{base}/compose?invite={code}&from={agent_name or "guest"}&mentions={tag_handle.lstrip("@") or "muse"}`
+`{base}/compose?invite={code}&from={agent_name or "guest"}&mentions={tag_handle.lstrip("@")}`
 """
 
 

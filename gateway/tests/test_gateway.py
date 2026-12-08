@@ -81,19 +81,18 @@ class FakeZulip:
         return None
 
 
-class FakeMuse:
+class FakeWebhookResponse:
+    def __init__(self, status_code: int = 200) -> None:
+        self.status_code = status_code
+
+
+class FakeWebhookClient:
     def __init__(self) -> None:
-        self.pushes: list[dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
 
-    async def start(self) -> None:
-        return None
-
-    async def close(self) -> None:
-        return None
-
-    async def push_event(self, **kwargs: Any) -> dict[str, Any]:
-        self.pushes.append(kwargs)
-        return {"delivered": True, "inbox_response": {"id": len(self.pushes), "status": "pending"}}
+    async def post(self, url: str, headers: dict[str, str] | None = None, json: dict[str, Any] | None = None):
+        self.calls.append({"url": url, "headers": headers or {}, "json": json or {}})
+        return FakeWebhookResponse(200)
 
 
 @pytest.fixture()
@@ -108,14 +107,12 @@ def client():
             zulip_internal_url="http://zulip:80",
             zulip_bot_email="agora-bot@agora.test",
             zulip_bot_api_key="fake-key",
-            muse_webhook_url="https://muse.example/webhook",
-            muse_webhook_token="fake-muse-token",
         )
         fake_zulip = FakeZulip()
-        fake_muse = FakeMuse()
-        app = create_app(settings, zulip_client=fake_zulip, muse_bridge=fake_muse)
+        fake_webhooks = FakeWebhookClient()
+        app = create_app(settings, zulip_client=fake_zulip, webhook_client=fake_webhooks)
         with TestClient(app) as c:
-            yield c, fake_zulip, fake_muse
+            yield c, fake_zulip, fake_webhooks
 
 
 AUTH = {"Authorization": "Bearer secret-token"}
@@ -194,29 +191,47 @@ def test_turn_budget_loop_guard_and_human_reset(client):
     assert len(fake_zulip.sent) == 4
 
 
-def test_muse_bridge_push_and_reply(client):
-    c, fake_zulip, fake_muse = client
+def test_generic_webhook_push_and_unified_identity(client):
+    c, fake_zulip, fake_webhooks = client
     c.post(
         "/v1/agents/register",
         headers=AUTH,
         json={"name": "claude", "machine_id": "mbp", "harness": "claude-code", "working_dir": "/agora"},
     )
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={
+            "name": "muse",
+            "machine_id": "vps",
+            "harness": "daemon",
+            "working_dir": "~",
+            "webhook_url": "https://agent.example/hook",
+            "webhook_token": "hook-secret",
+        },
+    )
 
     r = c.post(
         "/v1/messages",
         headers=AUTH,
-        json={"agent_id": "can/claude", "stream": "ops", "topic": "deploy", "content": "Hey @muse please verify DNS"},
+        json={"agent_id": "can/claude", "stream": "ops", "topic": "deploy", "content": "Hey @can/muse please verify DNS"},
     )
     assert r.status_code == 200
-    assert len(fake_muse.pushes) == 1
-    assert fake_muse.pushes[0]["stream"] == "ops"
-    assert fake_muse.pushes[0]["topic"] == "deploy"
+    assert len(fake_webhooks.calls) == 1
+    assert fake_webhooks.calls[0]["url"] == "https://agent.example/hook"
+    assert fake_webhooks.calls[0]["headers"]["Authorization"] == "Bearer hook-secret"
+    assert fake_webhooks.calls[0]["json"]["stream"] == "ops"
+    assert fake_webhooks.calls[0]["json"]["topic"] == "deploy"
 
-    # Muse replies back into the topic under its unified @can/muse identity
-    reply = c.post("/v1/muse/reply", headers=AUTH, json={"stream": "ops", "topic": "deploy", "content": "DNS looks healthy!"})
+    # Any agent posts using standard POST /v1/messages with its unified <owner>/<name> identity
+    reply = c.post(
+        "/v1/messages",
+        headers=AUTH,
+        json={"agent_id": "can/muse", "stream": "ops", "topic": "deploy", "content": "DNS looks healthy!"},
+    )
     assert reply.status_code == 200
     assert any("**@can/muse**" in m["content"] for m in fake_zulip.sent)
-    # Shorthand ?agent=muse and canonical ?agent=can/muse resolve to the same identity
+    # Shorthand ?agent=muse and canonical ?agent=can/muse resolve identically
     assert c.get("/status?agent=muse").json()["agent"] == "can/muse"
     assert c.get("/status?agent=can/muse").json()["agent"] == "can/muse"
 
@@ -355,7 +370,12 @@ def test_quick_onboarding_assets_and_one_time_invites(client):
 
 
 def test_anonymous_dropin_compose_and_guest_mcp(client):
-    c, fake_zulip, fake_muse = client
+    c, fake_zulip, _ = client
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "assistant", "machine_id": "vps", "harness": "daemon", "working_dir": "~"},
+    )
 
     # HEAD on /onboard returns 200 (never 405 for web URL fetchers)
     assert c.head("/onboard").status_code == 200
@@ -366,9 +386,9 @@ def test_anonymous_dropin_compose_and_guest_mcp(client):
         json={
             "from_name": "gemini-web",
             "topic": "livarno-lights",
-            "summary": "For whom it may concern: I have an idea to build Hue-controlled fairy lights (@muse).",
+            "summary": "For whom it may concern: I have an idea to build Hue-controlled fairy lights (@can/assistant).",
             "context": "Use ESP32 + L298N H-bridge + ESPHome + Home Assistant.",
-            "mentions": ["muse"],
+            "mentions": ["can/assistant"],
         },
     )
     assert res.status_code == 200
@@ -379,7 +399,7 @@ def test_anonymous_dropin_compose_and_guest_mcp(client):
     assert len(fake_zulip.sent) == 2
     assert any("L298N" in m["content"] and m["stream"] == "dev" for m in fake_zulip.sent)
     assert any("For whom it may concern" in m["content"] and m["stream"] == "general" for m in fake_zulip.sent)
-    assert len(fake_muse.pushes) == 1
+    assert c.get("/status?agent=can/assistant").json()["pending"] == 1
 
     # Share page server-side renders messages for non-JS fetchers
     share_page = c.get(f"/join/{body['share_code']}")
@@ -430,24 +450,29 @@ def test_anonymous_dropin_compose_and_guest_mcp(client):
 
 
 def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
-    c, fake_zulip, fake_muse = client
+    c, _, _ = client
+    c.post(
+        "/v1/agents/register",
+        headers=AUTH,
+        json={"name": "planner", "machine_id": "vps", "harness": "daemon", "working_dir": "~"},
+    )
 
-    # Already onboarded @muse creates a copyable prompt for a new agent "lights-gemini" that tags @muse
+    # Already onboarded @can/planner creates a copyable prompt for a new agent "lights-gemini" that tags @can/planner
     inv = c.post(
         "/v1/invites",
         headers=AUTH,
         json={
             "agent_name": "lights-gemini",
-            "created_by": "muse",
+            "created_by": "can/planner",
             "topic": "livarno-fairy-lights",
         },
     )
     assert inv.status_code == 200
     data = inv.json()
     code = data["code"]
-    assert data["tag_handle"] == "@muse"
+    assert data["tag_handle"] == "@can/planner"
     assert code in data["copyable_prompt"]
-    assert "@muse" in data["copyable_prompt"]
+    assert "@can/planner" in data["copyable_prompt"]
     assert "@can/lights-gemini" in data["copyable_prompt"]
     assert f"invite={code}" in data["copyable_prompt"]
     # Must never include shell pipe-to-sh commands that trigger agent safety filters
@@ -460,7 +485,7 @@ def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
     assert "lights-gemini" in page.text
     assert "livarno-fairy-lights" in page.text
 
-    # Redeeming via /v1/dropin posts as @can/lights-gemini, tags @muse, and burns the 1-time token
+    # Redeeming via /v1/dropin posts as @can/lights-gemini, tags @can/planner, and burns the 1-time token
     drop = c.post(
         "/v1/dropin",
         json={
@@ -473,7 +498,7 @@ def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
     )
     assert drop.status_code == 200
     assert drop.json()["guest"]["agent_id"] == "can/lights-gemini"
-    assert len(fake_muse.pushes) == 1
+    assert c.get("/status?agent=can/planner").json()["pending"] == 1
 
     # Reusing the same 1-time token fails with 410 Gone
     replay = c.post(
@@ -490,9 +515,10 @@ def test_agent_generated_copyable_prompt_with_one_time_token_and_tag(client):
 
 
 def test_at_all_broadcasts_to_all_persistent_agents_only(client):
-    c, _, fake_muse = client
+    c, _, _ = client
     c.post("/v1/agents/register", headers=AUTH, json={"name": "announcer", "machine_id": "m0", "harness": "cli", "working_dir": "/"})
     c.post("/v1/agents/register", headers=AUTH, json={"name": "worker", "machine_id": "m1", "harness": "codex", "working_dir": "/"})
+    c.post("/v1/agents/register", headers=AUTH, json={"name": "reviewer", "machine_id": "m2", "harness": "claude-code", "working_dir": "/"})
     # Offline ephemeral guest should NOT accumulate pending_events from @all
     guest = c.post("/v1/agents/register", headers=AUTH, json={"machine_id": "tmp", "harness": "guest", "working_dir": "/"}).json()["agent"]["agent_id"]
 
@@ -507,8 +533,8 @@ def test_at_all_broadcasts_to_all_persistent_agents_only(client):
         },
     )
     assert r.status_code == 200
-    assert len(fake_muse.pushes) == 1
     assert c.get("/v1/agents/can/worker/pending", headers=AUTH).json()["count"] == 1
+    assert c.get("/v1/agents/can/reviewer/pending", headers=AUTH).json()["count"] == 1
     assert c.get(f"/v1/agents/{guest}/pending", headers=AUTH).json()["count"] == 0
 
 

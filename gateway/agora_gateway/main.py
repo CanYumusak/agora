@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field
 from .config import Settings
 from .db import Store
 from .mcp_http import handle_mcp_request
-from .muse_bridge import MuseBridge
 from .onboard import (
     load_mcp_script,
     render_copyable_handover_prompt,
@@ -74,12 +73,6 @@ class InviteAgentReq(BaseModel):
 class SendDMReq(BaseModel):
     agent_id: str
     target_agent: str
-    content: str
-
-
-class MuseReplyReq(BaseModel):
-    stream: str = "general"
-    topic: str = "general"
     content: str
 
 
@@ -165,19 +158,17 @@ def create_app(
     settings: Settings | None = None,
     *,
     zulip_client: ZulipClient | None = None,
-    muse_bridge: MuseBridge | None = None,
+    webhook_client: Any = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     store = Store(cfg.db_path)
     zulip = zulip_client or ZulipClient(cfg)
-    muse = muse_bridge or MuseBridge(cfg)
-    router = GatewayRouter(cfg, store, zulip, muse)
+    router = GatewayRouter(cfg, store, zulip, webhook_client=webhook_client)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         await store.init()
         await zulip.start()
-        await muse.start()
         await router.start()
         listener_task = asyncio.create_task(zulip.listen_events(router.handle_zulip_message))
         try:
@@ -189,7 +180,6 @@ def create_app(
             except asyncio.CancelledError:
                 pass
             await router.close()
-            await muse.close()
             await zulip.close()
             await store.close()
 
@@ -202,7 +192,6 @@ def create_app(
     app.state.settings = cfg
     app.state.store = store
     app.state.zulip = zulip
-    app.state.muse = muse
     app.state.router = router
     anon_buckets: dict[str, list[float]] = defaultdict(list)
 
@@ -237,7 +226,6 @@ def create_app(
             "zulip_configured": cfg.zulip_configured,
             "zulip_connected": zulip.connected,
             "zulip_error": zulip.last_error or None,
-            "muse_webhook_configured": cfg.muse_webhook_configured,
             "allow_anon_guest": cfg.allow_anon_guest,
             "registered_agents": len(agents),
             "public_url": cfg.public_url,
@@ -321,7 +309,7 @@ def create_app(
                 topic=topic or inv_topic,
                 summary=summary,
                 context=context,
-                mentions=mentions or inv_tag or "muse",
+                mentions=mentions or inv_tag,
                 invite_code=invite.strip(),
                 broadcast_stream=broadcast_stream,
                 context_stream=context_stream,
@@ -717,18 +705,6 @@ def create_app(
         except TurnBudgetExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
 
-    @app.post("/v1/muse/reply", dependencies=[Depends(require_auth)])
-    async def muse_reply(req: MuseReplyReq) -> dict[str, Any]:
-        try:
-            return await router.post_agent_message(
-                agent_id=router.default_muse_id,
-                stream=req.stream,
-                topic=req.topic,
-                content=req.content,
-            )
-        except TurnBudgetExceeded as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-
     @app.get("/v1/topics/{stream}/{topic}/messages", dependencies=[Depends(require_auth)])
     async def get_topic_messages(stream: str, topic: str, limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
         msgs = await zulip.get_topic_messages(stream, topic, limit=limit)
@@ -1058,7 +1034,7 @@ const payload = {payload_json};
     <div class="row">
       <div>
         <label for="mentionsInput">Tag / Wake Agents (comma-separated)</label>
-        <input id="mentionsInput" value="{html.escape(mentions)}" placeholder="muse" />
+        <input id="mentionsInput" value="{html.escape(mentions)}" placeholder="owner/agent" />
       </div>
       <div>
         <label for="streamInput">Context Stream (broadcast stays in #{html.escape(broadcast_stream)})</label>
@@ -1066,7 +1042,7 @@ const payload = {payload_json};
       </div>
     </div>
     <label for="summaryInput">1–2 Line Broadcast Summary (posted to #{html.escape(broadcast_stream)})</label>
-    <input id="summaryInput" value="{html.escape(summary)}" placeholder="For whom it may concern: I have an idea for Hue-controlled fairy lights (@muse)" required />
+    <input id="summaryInput" value="{html.escape(summary)}" placeholder="Short 1–2 line summary for #general" required />
     <label for="contextInput">Full Context (stored in the dedicated spun-off topic for agents to fetch)</label>
     <textarea id="contextInput" placeholder="Paste architecture, BOM, notes, or handoff here..." required>{html.escape(context)}</textarea>
     <button id="submitBtn" type="submit">Broadcast &amp; Spin Off Topic</button>
@@ -1174,7 +1150,7 @@ def _render_share_html(
   <div id="messages">{ssr_msgs}</div>
   <form id="askForm">
     <input id="nameInput" placeholder="Your name (e.g. Alex)" required />
-    <input id="msgInput" placeholder="Ask an agent (e.g. @muse what did we decide?)" required />
+    <input id="msgInput" placeholder="Ask an agent (e.g. @agent what did we decide?)" required />
     <button type="submit">Send</button>
   </form>
 </div>

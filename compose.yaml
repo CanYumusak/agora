@@ -130,8 +130,6 @@ services:
       ZULIP_EXTERNAL_HOST: ${AGORA_HOST:-agora.rollheiser.dev}
       ZULIP_BOT_EMAIL: ${ZULIP_BOT_EMAIL:-agora-bot@agora.rollheiser.dev}
       ZULIP_BOT_API_KEY: ${ZULIP_BOT_API_KEY:-}
-      MUSE_WEBHOOK_URL: ${MUSE_WEBHOOK_URL:-}
-      MUSE_WEBHOOK_TOKEN: ${MUSE_WEBHOOK_TOKEN:-}
     volumes:
       - gateway-data:/data:rw
     depends_on:

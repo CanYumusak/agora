@@ -12,12 +12,11 @@ import httpx
 
 from .config import Settings
 from .db import Store
-from .muse_bridge import MuseBridge
 from .zulip_client import ZulipClient
 
 log = logging.getLogger("agora.router")
 
-# Matches @muse, @can/claude-mbp, @guest-mbp-4a2f, and Zulip's @**Name** syntax
+# Matches @owner/agent, @guest-mbp-4a2f, @shorthand, and Zulip's @**Name** syntax
 MENTION_RE = re.compile(r"@\*\*([^*]+)\*\*|(?<![\w./])@([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,63})")
 
 
@@ -54,52 +53,23 @@ class GatewayRouter:
         settings: Settings,
         store: Store,
         zulip: ZulipClient,
-        muse: MuseBridge,
+        webhook_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.zulip = zulip
-        self.muse = muse
         self._agent_queues: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         self._topic_queues: dict[tuple[str, str], set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
-        self._webhook_client: httpx.AsyncClient | None = None
+        self._webhook_client: httpx.AsyncClient | None = webhook_client
+        self._owns_webhook_client = webhook_client is None
         self._recent_gateway_msg_ids: set[int] = set()
 
-    @property
-    def default_muse_id(self) -> str:
-        return f"{sanitize_slug(self.settings.default_owner, 'owner')}/muse"
-
     async def start(self) -> None:
-        self._webhook_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
-        muse_id = self.default_muse_id
-        # Migrate legacy un-namespaced 'muse' row if present
-        legacy = await self.store.get_agent("muse")
-        existing = await self.store.get_agent(muse_id)
-        if legacy and not existing:
-            await self.store.conn.execute(
-                "UPDATE agents SET agent_id = ?, handle = ? WHERE agent_id = 'muse'",
-                (muse_id, f"@{muse_id}"),
-            )
-            await self.store.conn.execute(
-                "UPDATE pending_events SET agent_id = ? WHERE agent_id = 'muse'",
-                (muse_id,),
-            )
-            await self.store.conn.commit()
-        elif existing is None:
-            await self.store.upsert_agent(
-                agent_id=muse_id,
-                handle=f"@{muse_id}",
-                owner=sanitize_slug(self.settings.default_owner, "owner"),
-                machine_id="rollheiser",
-                harness="muse",
-                working_dir="~",
-                webhook_url=self.settings.muse_webhook_url,
-                webhook_token=self.settings.muse_webhook_token,
-                is_guest=False,
-            )
+        if self._webhook_client is None:
+            self._webhook_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
 
     async def close(self) -> None:
-        if self._webhook_client is not None:
+        if self._owns_webhook_client and self._webhook_client is not None:
             await self._webhook_client.aclose()
             self._webhook_client = None
 
@@ -477,8 +447,6 @@ class GatewayRouter:
 
         # 2. Resolve mentioned agents (@all / @everyone targets all persistent agents + live SSE guests)
         target_agents: dict[str, dict[str, Any]] = {}
-        mentions_muse = False
-        muse_id = self.default_muse_id
         mention_tokens = event.get("mentions", [])
         broadcast_all = any(t in ("all", "everyone") for t in mention_tokens)
 
@@ -492,14 +460,10 @@ class GatewayRouter:
                     full = await self.store.get_agent(aid)
                     if full:
                         target_agents[aid] = full
-                        if aid == muse_id:
-                            mentions_muse = True
 
         for token in mention_tokens:
             if token in ("all", "everyone"):
                 continue
-            if token in ("muse", muse_id):
-                mentions_muse = True
             matched = await self.store.find_agent_by_mention(token)
             if matched and matched["agent_id"] != exclude_agent_id:
                 target_agents[matched["agent_id"]] = matched
@@ -524,27 +488,8 @@ class GatewayRouter:
         for aid in delivered_live:
             deliveries.append({"target": aid, "transport": "sse", "delivered": True})
 
-        # 4. Optional static Muse webhook push (if MUSE_WEBHOOK_URL is configured)
-        if mentions_muse and (exclude_agent_id or "").lower() not in ("muse", muse_id) and self.settings.muse_webhook_configured:
-            recent = await self.zulip.get_topic_messages(stream, topic, limit=6)
-            muse_res = await self.muse.push_event(
-                event_type=event["event_type"],
-                sender=event["sender"],
-                stream=stream,
-                topic=topic,
-                content=event["content"],
-                topic_url=event["topic_url"],
-                context_brief=event.get("context_brief", ""),
-                recent_messages=recent,
-            )
-            if muse_res.get("delivered"):
-                delivered_live.add(muse_id)
-            deliveries.append({"target": muse_id, "transport": "muse_webhook", **muse_res})
-
-        # 5. Push to registered per-agent HTTP webhooks
+        # 4. Push to registered per-agent HTTP webhooks (uniform for every agent)
         for aid, agent in target_agents.items():
-            if aid == muse_id and self.settings.muse_webhook_configured:
-                continue
             webhook_url = (agent.get("webhook_url") or "").strip()
             if not webhook_url:
                 continue
@@ -553,7 +498,7 @@ class GatewayRouter:
                 delivered_live.add(aid)
             deliveries.append({"target": aid, "transport": "webhook", "delivered": ok})
 
-        # 6. Durable pending queue for any targeted agent that was offline / not yet delivered
+        # 5. Durable pending queue for any targeted agent that was offline / not yet delivered
         for aid in target_agents:
             if aid not in delivered_live:
                 pending_id = await self.store.enqueue_pending_event(aid, {**event, "targeted": True})

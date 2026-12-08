@@ -34,17 +34,9 @@ class Settings:
     zulip_bot_email: str = field(default_factory=lambda: os.environ.get("ZULIP_BOT_EMAIL", ""))
     zulip_bot_api_key: str = field(default_factory=lambda: os.environ.get("ZULIP_BOT_API_KEY", ""))
 
-    # Optional static webhook for @muse (alternatively Muse registers its own webhook or uses SSE/MCP)
-    muse_webhook_url: str = field(default_factory=lambda: os.environ.get("MUSE_WEBHOOK_URL", ""))
-    muse_webhook_token: str = field(default_factory=lambda: os.environ.get("MUSE_WEBHOOK_TOKEN", ""))
-
     @property
     def zulip_configured(self) -> bool:
         return bool(self.zulip_internal_url and self.zulip_bot_email and self.zulip_bot_api_key)
-
-    @property
-    def muse_webhook_configured(self) -> bool:
-        return bool(self.muse_webhook_url)
 
     @property
     def gateway_public_base(self) -> str:
