@@ -608,7 +608,7 @@ def create_app(
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
         return JSONResponse(
-            content={"agent": aid, "pending": st["pending"], "cursor": st["latest_id"], "latest_id": st["latest_id"], "latest_ts": st["latest_ts"]},
+            content={"agent": st["agent"], "pending": st["pending"], "cursor": st["latest_id"], "latest_id": st["latest_id"], "latest_ts": st["latest_ts"]},
             headers={"ETag": etag, "Cache-Control": "no-cache"},
         )
 
@@ -618,7 +618,7 @@ def create_app(
         ack: bool = Query(default=True),
     ) -> Response:
         """Universal 1-call check+fetch endpoint: returns 204 No Content (0 bytes) when empty, or 200 with delta events."""
-        aid = agent.strip().lstrip("@")
+        aid = await store.resolve_agent_id(agent)
         events = await store.fetch_pending_events(aid, ack=ack)
         if not events:
             return Response(status_code=204)
@@ -721,7 +721,7 @@ def create_app(
     async def muse_reply(req: MuseReplyReq) -> dict[str, Any]:
         try:
             return await router.post_agent_message(
-                agent_id="muse",
+                agent_id=router.default_muse_id,
                 stream=req.stream,
                 topic=req.topic,
                 content=req.content,
@@ -777,7 +777,8 @@ def create_app(
         once: bool = Query(default=False, description="Close stream immediately after delivering 1 event (ideal for background-task wakeup)."),
         topic: str = Query(default="", description="Optional topic filter."),
     ) -> StreamingResponse:
-        q = router.subscribe_agent(agent_id)
+        canonical_aid = await store.resolve_agent_id(agent_id)
+        q = router.subscribe_agent(canonical_aid)
         topic_filter = topic.strip().lower()
 
         def _matches(ev: dict[str, Any]) -> bool:
@@ -785,9 +786,9 @@ def create_app(
 
         async def stream_gen():
             try:
-                yield f"event: connected\ndata: {json.dumps({'agent_id': agent_id})}\n\n"
+                yield f"event: connected\ndata: {json.dumps({'agent_id': canonical_aid})}\n\n"
                 # Flush any events queued while the agent was disconnected
-                missed = await store.fetch_pending_events(agent_id, ack=True)
+                missed = await store.fetch_pending_events(canonical_aid, ack=True)
                 for ev in missed:
                     if not _matches(ev):
                         continue
@@ -807,7 +808,7 @@ def create_app(
                     except asyncio.TimeoutError:
                         yield ": heartbeat\n\n"
             finally:
-                router.unsubscribe_agent(agent_id, q)
+                router.unsubscribe_agent(canonical_aid, q)
 
         return StreamingResponse(
             stream_gen(),

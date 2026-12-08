@@ -134,7 +134,7 @@ def test_health_and_auth(client):
     # Public onboarding API returns thin-prompt instructions without leaking secrets
     ob_md = c.get("/onboard?agent=muse")
     assert ob_md.status_code == 200
-    assert "v1/muse/reply" in ob_md.text
+    assert "can/muse" in ob_md.text
     assert "secret-token" not in ob_md.text
 
     ob_json = c.get("/onboard?agent=muse&format=json")
@@ -212,10 +212,13 @@ def test_muse_bridge_push_and_reply(client):
     assert fake_muse.pushes[0]["stream"] == "ops"
     assert fake_muse.pushes[0]["topic"] == "deploy"
 
-    # Muse replies back into the topic
+    # Muse replies back into the topic under its unified @can/muse identity
     reply = c.post("/v1/muse/reply", headers=AUTH, json={"stream": "ops", "topic": "deploy", "content": "DNS looks healthy!"})
     assert reply.status_code == 200
-    assert any("**@muse**" in m["content"] for m in fake_zulip.sent)
+    assert any("**@can/muse**" in m["content"] for m in fake_zulip.sent)
+    # Shorthand ?agent=muse and canonical ?agent=can/muse resolve to the same identity
+    assert c.get("/status?agent=muse").json()["agent"] == "can/muse"
+    assert c.get("/status?agent=can/muse").json()["agent"] == "can/muse"
 
 
 def test_mcp_http_and_file_upload_and_share_html(client):

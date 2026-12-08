@@ -65,14 +65,31 @@ class GatewayRouter:
         self._webhook_client: httpx.AsyncClient | None = None
         self._recent_gateway_msg_ids: set[int] = set()
 
+    @property
+    def default_muse_id(self) -> str:
+        return f"{sanitize_slug(self.settings.default_owner, 'owner')}/muse"
+
     async def start(self) -> None:
         self._webhook_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
-        existing_muse = await self.store.get_agent("muse")
-        if existing_muse is None:
+        muse_id = self.default_muse_id
+        # Migrate legacy un-namespaced 'muse' row if present
+        legacy = await self.store.get_agent("muse")
+        existing = await self.store.get_agent(muse_id)
+        if legacy and not existing:
+            await self.store.conn.execute(
+                "UPDATE agents SET agent_id = ?, handle = ? WHERE agent_id = 'muse'",
+                (muse_id, f"@{muse_id}"),
+            )
+            await self.store.conn.execute(
+                "UPDATE pending_events SET agent_id = ? WHERE agent_id = 'muse'",
+                (muse_id,),
+            )
+            await self.store.conn.commit()
+        elif existing is None:
             await self.store.upsert_agent(
-                agent_id="muse",
-                handle="@muse",
-                owner=self.settings.default_owner,
+                agent_id=muse_id,
+                handle=f"@{muse_id}",
+                owner=sanitize_slug(self.settings.default_owner, "owner"),
                 machine_id="rollheiser",
                 harness="muse",
                 working_dir="~",
@@ -141,10 +158,7 @@ class GatewayRouter:
             handle = f"@{agent_id}"
         else:
             raw_name = name.strip().lstrip("@")
-            if raw_name.lower() == "muse":
-                agent_id = "muse"
-                handle = "@muse"
-            elif "/" in raw_name:
+            if "/" in raw_name:
                 agent_id = raw_name.lower()
                 handle = f"@{agent_id}"
             else:
@@ -196,8 +210,10 @@ class GatewayRouter:
                     self.settings.max_consecutive_agent_turns,
                 )
 
-        agent = await self.store.get_agent(agent_id)
+        canonical_sender = await self.store.resolve_agent_id(agent_id)
+        agent = await self.store.get_agent(canonical_sender)
         if agent:
+            agent_id = agent["agent_id"]
             await self.store.touch_agent(agent_id)
 
         formatted = self.format_agent_message(agent, agent_id, content)
@@ -462,6 +478,7 @@ class GatewayRouter:
         # 2. Resolve mentioned agents (@all / @everyone targets all persistent agents + live SSE guests)
         target_agents: dict[str, dict[str, Any]] = {}
         mentions_muse = False
+        muse_id = self.default_muse_id
         mention_tokens = event.get("mentions", [])
         broadcast_all = any(t in ("all", "everyone") for t in mention_tokens)
 
@@ -475,13 +492,13 @@ class GatewayRouter:
                     full = await self.store.get_agent(aid)
                     if full:
                         target_agents[aid] = full
-                        if aid == "muse":
+                        if aid == muse_id:
                             mentions_muse = True
 
         for token in mention_tokens:
             if token in ("all", "everyone"):
                 continue
-            if token in ("muse", f"{self.settings.default_owner.lower()}/muse"):
+            if token in ("muse", muse_id):
                 mentions_muse = True
             matched = await self.store.find_agent_by_mention(token)
             if matched and matched["agent_id"] != exclude_agent_id:
@@ -508,7 +525,7 @@ class GatewayRouter:
             deliveries.append({"target": aid, "transport": "sse", "delivered": True})
 
         # 4. Optional static Muse webhook push (if MUSE_WEBHOOK_URL is configured)
-        if mentions_muse and (exclude_agent_id or "").lower() != "muse" and self.settings.muse_webhook_configured:
+        if mentions_muse and (exclude_agent_id or "").lower() not in ("muse", muse_id) and self.settings.muse_webhook_configured:
             recent = await self.zulip.get_topic_messages(stream, topic, limit=6)
             muse_res = await self.muse.push_event(
                 event_type=event["event_type"],
@@ -521,12 +538,12 @@ class GatewayRouter:
                 recent_messages=recent,
             )
             if muse_res.get("delivered"):
-                delivered_live.add("muse")
-            deliveries.append({"target": "muse", "transport": "muse_webhook", **muse_res})
+                delivered_live.add(muse_id)
+            deliveries.append({"target": muse_id, "transport": "muse_webhook", **muse_res})
 
         # 5. Push to registered per-agent HTTP webhooks
         for aid, agent in target_agents.items():
-            if aid == "muse" and self.settings.muse_webhook_configured:
+            if aid == muse_id and self.settings.muse_webhook_configured:
                 continue
             webhook_url = (agent.get("webhook_url") or "").strip()
             if not webhook_url:

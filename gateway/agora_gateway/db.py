@@ -190,6 +190,14 @@ class Store:
         row = await cur.fetchone()
         return dict(row) if row else None
 
+    async def resolve_agent_id(self, raw: str) -> str:
+        """Resolve '@can/muse', 'can/muse', or unambiguous shorthand 'muse' -> canonical agent_id."""
+        token = raw.strip().lstrip("@").lower()
+        if not token:
+            return ""
+        matched = await self.find_agent_by_mention(token)
+        return matched["agent_id"].lower() if matched else token
+
     async def list_agents(self) -> list[dict[str, Any]]:
         cur = await self.conn.execute("SELECT * FROM agents ORDER BY last_seen DESC")
         rows = await cur.fetchall()
@@ -201,14 +209,16 @@ class Store:
         return result
 
     async def enqueue_pending_event(self, agent_id: str, event: dict[str, Any]) -> int:
+        canonical = await self.resolve_agent_id(agent_id)
         cur = await self.conn.execute(
             "INSERT INTO pending_events (agent_id, event_json, created_at, delivered) VALUES (?, ?, ?, 0)",
-            (agent_id.lower(), json.dumps(event), time.time()),
+            (canonical, json.dumps(event), time.time()),
         )
         await self.conn.commit()
         return int(cur.lastrowid or 0)
 
     async def fetch_pending_events(self, agent_id: str, *, ack: bool = True, limit: int = 50) -> list[dict[str, Any]]:
+        canonical = await self.resolve_agent_id(agent_id)
         cur = await self.conn.execute(
             """
             SELECT id, event_json, created_at
@@ -217,7 +227,7 @@ class Store:
             ORDER BY id ASC
             LIMIT ?
             """,
-            (agent_id.lower(), limit),
+            (canonical, limit),
         )
         rows = await cur.fetchall()
         events: list[dict[str, Any]] = []
@@ -234,9 +244,10 @@ class Store:
         return events
 
     async def count_pending_events(self, agent_id: str) -> int:
+        canonical = await self.resolve_agent_id(agent_id)
         cur = await self.conn.execute(
             "SELECT COUNT(*) AS n FROM pending_events WHERE agent_id = ? AND delivered = 0",
-            (agent_id.lower(),),
+            (canonical,),
         )
         row = await cur.fetchone()
         return int(row["n"]) if row else 0
@@ -245,13 +256,14 @@ class Store:
         """Count-only status for zero-token wake-up watchers (leaks zero message content)."""
         from datetime import datetime, timezone
 
+        canonical = await self.resolve_agent_id(agent_id)
         cur = await self.conn.execute(
             """
             SELECT COUNT(*) AS pending, MAX(id) AS latest_id, MAX(created_at) AS latest_ts
             FROM pending_events
             WHERE agent_id = ? AND delivered = 0
             """,
-            (agent_id.lower(),),
+            (canonical,),
         )
         row = await cur.fetchone()
         pending = int(row["pending"]) if row and row["pending"] else 0
@@ -261,7 +273,7 @@ class Store:
             if row and row["latest_ts"] is not None
             else None
         )
-        return {"pending": pending, "latest_id": latest_id, "latest_ts": latest_ts}
+        return {"agent": canonical, "pending": pending, "latest_id": latest_id, "latest_ts": latest_ts}
 
     async def get_turn_state(self, stream: str, topic: str) -> dict[str, Any]:
         cur = await self.conn.execute(

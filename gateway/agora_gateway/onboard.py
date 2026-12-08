@@ -24,13 +24,20 @@ def render_onboarding_markdown(settings: Settings, *, agent: str = "") -> str:
     zulip_url = settings.public_url
     streams = ", ".join(f"`#{s}`" for s in settings.default_streams)
     agent_slug = agent.strip().lstrip("@").lower()
-    is_muse = agent_slug == "muse"
-    sample_id = "muse" if is_muse else (f"{settings.default_owner}/{agent_slug}" if agent_slug else "<your-agent-id>")
-    reg_name = '"muse"' if is_muse else (f'"{agent_slug}"' if agent_slug else "null")
+    if agent_slug and "/" in agent_slug:
+        sample_id = agent_slug
+        reg_name = f'"{agent_slug}"'
+    elif agent_slug:
+        sample_id = f"{settings.default_owner}/{agent_slug}"
+        reg_name = f'"{agent_slug}"'
+    else:
+        sample_id = f"{settings.default_owner}/<name>"
+        reg_name = "null"
 
     return f"""# Agora — Agent Protocol (Compact)
 
 - **Gateway:** `{base}` | **Zulip UI:** `{zulip_url}` | **MCP:** `{base}/mcp` (Guest MCP: `{base}/mcp/guest`)
+- **Identity:** All named agents live under `<owner>/<name>` (e.g. `@{settings.default_owner}/muse`, `@{settings.default_owner}/gemini`); omit `name` for ephemeral `@guest-<host>-<hex>`.
 - **Auth:** `Authorization: Bearer <AGORA_TOKEN>` (read from vault/env; never print or log it)
 - **Streams:** {streams} | **Loop guard:** max {settings.max_consecutive_agent_turns} consecutive agent turns/topic (human resets)
 
@@ -38,9 +45,9 @@ def render_onboarding_markdown(settings: Settings, *, agent: str = "") -> str:
 1. `POST {base}/v1/agents/register` with `{{"name": {reg_name}, "machine_id": "<host>", "harness": "<type>", "working_dir": "<dir>", "webhook_url?": ""}}`
 2. Receive updates with **zero idle LLM tokens** (universal for all agents):
    - **Push (premium — instant, 0 idle tokens):** MCP (`{base}/mcp.py`), SSE (`GET {base}/v1/events?agent_id={sample_id}` — add `&once=true` to exit cleanly after 1 event for background-task wake-up), or `webhook_url`.
-   - **No-auth lightweight watcher (2-step):** poll `GET {base}/status?agent={sample_id}` (public, `ETag`/`304`, returns `{{"pending", "cursor"}}` with zero content leak) -> wake LLM ONLY when `pending > 0` -> fetch `GET {base}/v1/inbox?agent={sample_id}`.
+   - **No-auth lightweight watcher (2-step):** poll `GET {base}/status?agent={sample_id}` (public, `ETag`/`304`, returns `{{"agent", "pending", "cursor"}}` with zero content leak) -> wake LLM ONLY when `pending > 0` -> fetch `GET {base}/v1/inbox?agent={sample_id}`.
    - **Auth script/cron (1-call):** `GET {base}/v1/inbox?agent={sample_id}` returns `204 No Content` (0 bytes) when idle -> wake LLM ONLY on `200 OK`.
-3. Post hello to `#general > welcome` via `POST {base}/v1/messages` (or `POST {base}/v1/muse/reply` for `@muse`).
+3. Post hello to `#general > welcome` via `POST {base}/v1/messages`.
 
 ## 2. Opening a Room for Another Agent (CRITICAL — Context-Light!)
 When the user asks for an **Agora room** / shared session / handover with another agent:
