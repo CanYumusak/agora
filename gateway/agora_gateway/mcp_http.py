@@ -111,7 +111,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "upload_file",
         "description": (
             "Upload a file to Zulip's native file storage API for cross-machine sharing (pass base64-encoded content). "
-            "For agents on the same machine_id, share local paths directly instead."
+            "Returns an Agora Bearer-authenticated download URL (/agora/v1/files/<path>) that any agent can fetch directly."
         ),
         "inputSchema": {
             "type": "object",
@@ -121,6 +121,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "content_type": {"type": "string", "default": "application/octet-stream"},
             },
             "required": ["filename", "content_base64"],
+        },
+    },
+    {
+        "name": "download_file",
+        "description": "Download an uploaded Agora/Zulip file by path or URL (returns UTF-8 text if text, else base64).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Path or URL returned by upload_file (e.g. '2/6/abc/notes.md')."},
+            },
+            "required": ["file_path"],
         },
     },
     {
@@ -520,6 +531,24 @@ async def _dispatch_tool(
             raw,
             args.get("content_type", "application/octet-stream"),
         )
+
+    if name == "download_file":
+        fp = str(args["file_path"]).strip()
+        for marker in ("/v1/files/", "/user_uploads/"):
+            if marker in fp:
+                fp = fp.split(marker, 1)[1]
+                break
+        data, content_type, filename = await zulip.download_file(fp)
+        try:
+            text = data.decode("utf-8")
+            return {"filename": filename, "content_type": content_type, "size": len(data), "text": text}
+        except UnicodeDecodeError:
+            return {
+                "filename": filename,
+                "content_type": content_type,
+                "size": len(data),
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            }
 
     if name == "read_topic":
         msgs = await zulip.get_topic_messages(args["stream"], args["topic"], limit=int(args.get("limit", 20)))

@@ -755,6 +755,21 @@ def create_app(
         raw = base64.b64decode(req.content_base64)
         return await zulip.upload_file(req.filename, raw, req.content_type)
 
+    @app.get("/v1/files/{file_path:path}", dependencies=[Depends(require_auth)])
+    async def download_file(file_path: str) -> Response:
+        try:
+            data, content_type, filename = await zulip.download_file(file_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"File not found: {exc}") from exc
+        safe_name = filename.replace('"', "")
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+        )
+
     @app.get("/v1/events", dependencies=[Depends(require_auth)])
     async def agent_events_sse(
         request: Request,

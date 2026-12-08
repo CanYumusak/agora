@@ -143,8 +143,32 @@ class ZulipClient:
         resp.raise_for_status()
         body = resp.json()
         uri = body.get("uri") or body.get("url") or ""
-        full_url = uri if uri.startswith("http") else f"{self.settings.public_url}{uri}"
-        return {"uri": uri, "url": full_url, "filename": filename, "size": len(data)}
+        zulip_url = uri if uri.startswith("http") else f"{self.settings.public_url}{uri}"
+        rel_path = uri.lstrip("/")
+        if rel_path.startswith("user_uploads/"):
+            rel_path = rel_path[len("user_uploads/") :]
+        gateway_url = f"{self.settings.gateway_public_base}/v1/files/{rel_path}" if rel_path else zulip_url
+        return {
+            "uri": uri,
+            "url": gateway_url,
+            "zulip_url": zulip_url,
+            "filename": filename,
+            "size": len(data),
+        }
+
+    async def download_file(self, file_path: str) -> tuple[bytes, str, str]:
+        if not self.settings.zulip_configured:
+            raise RuntimeError("Zulip is not configured")
+        rel = file_path.strip().lstrip("/")
+        if rel.startswith("user_uploads/"):
+            rel = rel[len("user_uploads/") :]
+        if not rel or ".." in rel.split("/") or "\\" in rel:
+            raise ValueError("Invalid file path")
+        resp = await self.client.get(f"/user_uploads/{rel}", follow_redirects=True)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type") or "application/octet-stream"
+        filename = rel.rsplit("/", 1)[-1] or "download.bin"
+        return resp.content, content_type, filename
 
     async def listen_events(self, on_message: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         """Maintains a Zulip real-time Tornado push event queue and dispatches incoming messages."""

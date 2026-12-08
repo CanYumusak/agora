@@ -53,9 +53,29 @@ class FakeZulip:
         return [{"name": "general"}, {"name": "dev"}, {"name": "ops"}, {"name": "dms"}]
 
     async def upload_file(self, filename: str, data: bytes, content_type: str = "application/octet-stream") -> dict[str, Any]:
-        rec = {"uri": f"/user_uploads/{filename}", "url": f"https://agora.test/user_uploads/{filename}", "filename": filename, "size": len(data)}
+        rel = f"2/1/{filename}"
+        rec = {
+            "uri": f"/user_uploads/{rel}",
+            "url": f"https://agora.test/agora/v1/files/{rel}",
+            "zulip_url": f"https://agora.test/user_uploads/{rel}",
+            "filename": filename,
+            "size": len(data),
+            "_data": data,
+            "_content_type": content_type,
+        }
         self.uploads.append(rec)
-        return rec
+        return {k: v for k, v in rec.items() if not k.startswith("_")}
+
+    async def download_file(self, file_path: str) -> tuple[bytes, str, str]:
+        rel = file_path.strip().lstrip("/")
+        if rel.startswith("user_uploads/"):
+            rel = rel[len("user_uploads/") :]
+        if ".." in rel.split("/"):
+            raise ValueError("Invalid file path")
+        for u in self.uploads:
+            if u["uri"].endswith(rel):
+                return u["_data"], u["_content_type"], u["filename"]
+        raise FileNotFoundError(rel)
 
     async def listen_events(self, on_message) -> None:
         return None
@@ -228,6 +248,13 @@ def test_mcp_http_and_file_upload_and_share_html(client):
     )
     assert up.status_code == 200
     assert len(fake_zulip.uploads) == 1
+
+    # Authenticated agent can download uploaded file via Bearer token (no Zulip login needed); unauth fails 401
+    assert c.get("/v1/files/2/1/notes.txt").status_code == 401
+    dl = c.get("/v1/files/2/1/notes.txt", headers=AUTH)
+    assert dl.status_code == 200
+    assert dl.content == b"hello agora"
+    assert c.get("/v1/files/2/..%2Fsecret", headers=AUTH).status_code in (400, 404)
 
     share = c.post(
         "/v1/share",
