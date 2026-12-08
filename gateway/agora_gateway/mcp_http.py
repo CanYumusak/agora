@@ -7,7 +7,7 @@ from typing import Any
 
 from .config import Settings
 from .db import Store
-from .onboard import render_copyable_handover_prompt, render_copyable_invite_prompt
+from .onboard import render_copyable_handover_prompt, render_copyable_invite_prompt, render_room_join_prompt
 from .router import GatewayRouter, TurnBudgetExceeded
 from .zulip_client import ZulipClient
 
@@ -189,6 +189,33 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["topic", "summary", "context"],
+        },
+    },
+    {
+        "name": "create_room",
+        "description": (
+            "Open an Agora room for collaborating with another agent and return a 2-line caller-agnostic "
+            "`join_prompt` with a 1-time code. Do NOT ask who is joining; topic and context are optional."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "Your agent_id."},
+                "topic": {"type": "string", "default": "", "description": "Optional short topic slug (auto-generated if omitted)."},
+                "stream": {"type": "string", "default": "dev"},
+                "context": {"type": "string", "default": "", "description": "Optional concise brief posted into the room (keep token-light)."},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}, "url": {"type": "string"}},
+                        "required": ["name", "url"],
+                    },
+                    "default": [],
+                },
+                "max_uses": {"type": "integer", "default": 1},
+                "ttl_seconds": {"type": "integer", "default": 86400},
+            },
         },
     },
     {
@@ -531,6 +558,59 @@ async def _dispatch_tool(
             mentions=args.get("mentions") or [],
             harness="mcp-dropin",
         )
+
+    if name == "create_room":
+        import secrets as _secrets
+
+        stream = (args.get("stream") or "dev").strip() or "dev"
+        topic = (args.get("topic") or "").strip() or f"room-{_secrets.token_hex(2)}"
+        created_by = args.get("agent_id", "")
+        files_list = list(args.get("files") or [])
+        context = (args.get("context") or "").strip()
+        room = await store.create_handover(
+            title=topic,
+            stream=stream,
+            topic=topic,
+            task=context or f"Collaborate in #{stream} > {topic}.",
+            background="",
+            files=files_list,
+            created_by=created_by,
+            tag_handle=created_by,
+        )
+        inv = await store.create_invite(
+            agent_name="",
+            tag_handle=room["tag_handle"],
+            topic=topic,
+            handover_id=room["id"],
+            created_by=created_by,
+            ttl_seconds=int(args.get("ttl_seconds", 86400)),
+            max_uses=int(args.get("max_uses", 1)),
+        )
+        await store.set_handover_invite_code(room["id"], inv["code"])
+        topic_url = zulip.topic_url(stream, topic)
+        if context or files_list:
+            files_lines = "\n".join(f"- [{f['name']}]({f['url']})" for f in files_list)
+            body = context or f"Room `{topic}` opened."
+            if files_lines:
+                body += f"\n\n**Files:**\n{files_lines}"
+            await router.post_agent_message(
+                agent_id=created_by or "agora",
+                stream=stream,
+                topic=topic,
+                content=body,
+                event_type="room_created",
+                context_brief=topic,
+                explicit_targets=[],
+                bypass_turn_guard=True,
+            )
+        join_prompt = render_room_join_prompt(settings, room, inv["code"])
+        return {
+            "ok": True,
+            "code": inv["code"],
+            "room": {"id": room["id"], "stream": stream, "topic": topic, "topic_url": topic_url, "files": files_list},
+            "join_prompt": join_prompt,
+            "copyable_prompt": join_prompt,
+        }
 
     if name == "create_handover":
         files_list = list(args.get("files") or [])

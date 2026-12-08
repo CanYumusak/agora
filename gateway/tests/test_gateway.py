@@ -518,3 +518,43 @@ def test_backend_handover_thin_prompt_and_redemption(client):
 
     # Second redemption fails with 410 Gone
     assert c.post(f"/v1/invites/{code}/redeem").status_code == 410
+
+
+def test_agora_room_two_line_prompt_and_lightweight_join(client):
+    c, _, _ = client
+
+    # Muse opens a room WITHOUT knowing who joins or even needing a topic
+    res = c.post(
+        "/v1/rooms",
+        headers=AUTH,
+        json={
+            "created_by": "muse",
+            "context": "2025 German tax prep; travel tracker & money summary files attached.",
+            "files": [{"name": "travel-tracker-2025.csv", "url": "https://agora.test/user_uploads/travel.csv"}],
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    code = data["code"]
+    prompt = data["join_prompt"]
+
+    # Auto-generated topic, caller-agnostic 2-line prompt, zero curl/sh, zero leaked context
+    assert data["room"]["topic"].startswith("room-")
+    assert len(prompt.strip().splitlines()) == 2
+    assert code in prompt
+    assert "@muse" in prompt
+    assert "travel tracker" not in prompt
+    assert "curl" not in str(data) and "| sh" not in str(data)
+
+    # Joining agent redeems with lightweight context-minimal JSON (no giant markdown wall)
+    joined = c.post(f"/v1/rooms/{code}/join")
+    assert joined.status_code == 200
+    j = joined.json()
+    assert j["token"] == "secret-token"
+    assert j["room"]["files"][0]["name"] == "travel-tracker-2025.csv"
+    assert j["quick_protocol"]["tag_to_notify"] == "@muse"
+    assert "markdown" not in j
+    assert len(joined.text) < 1500
+
+    # Single-use code consumed
+    assert c.post(f"/v1/rooms/{code}/join").status_code == 410

@@ -271,6 +271,7 @@ def _inject_defaults(req: dict[str, Any]) -> dict[str, Any]:
         "send_dm",
         "invite_agent",
         "create_share_link",
+        "create_room",
         "create_handover",
         "create_agent_invite",
         "get_pending_events",
