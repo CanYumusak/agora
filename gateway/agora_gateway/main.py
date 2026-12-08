@@ -123,8 +123,17 @@ class CreateRoomReq(BaseModel):
     topic: str = Field(default="", max_length=60)
     context: str = Field(default="", max_length=16000)
     files: list[HandoverFileRef] = Field(default_factory=list)
+    allow_guests: bool = True
+    allow_other_identities: bool = True
+    allowed_names: list[str] = Field(default_factory=list)
     ttl_seconds: int = Field(default=86400, ge=60, le=604800)
     max_uses: int = Field(default=1, ge=1, le=100)
+
+
+class JoinRoomReq(BaseModel):
+    agent_name: str = ""
+    owner: str = ""
+    is_guest: bool = False
 
 
 class CreateHandoverReq(BaseModel):
@@ -324,6 +333,11 @@ def create_app(
         stream = req.stream.strip() or "dev"
         topic = req.topic.strip() or f"room-{secrets.token_hex(2)}"
         files_dicts = [{"name": f.name, "url": f.url} for f in req.files]
+        policy = {
+            "allow_guests": req.allow_guests,
+            "allow_other_identities": req.allow_other_identities,
+            "allowed_names": [n.strip().lstrip("@").lower() for n in req.allowed_names if n and n.strip()],
+        }
         room = await store.create_handover(
             title=topic,
             stream=stream,
@@ -331,6 +345,7 @@ def create_app(
             task=req.context.strip() or f"Collaborate in #{stream} > {topic}.",
             background="",
             files=files_dicts,
+            policy=policy,
             created_by=req.created_by,
             tag_handle=req.tag_handle or req.created_by,
         )
@@ -345,7 +360,6 @@ def create_app(
         )
         await store.set_handover_invite_code(room["id"], inv["code"])
         room["invite_code"] = inv["code"]
-        topic_url = zulip.topic_url(stream, topic)
 
         if req.context.strip() or files_dicts:
             files_lines = "\n".join(f"- [{f['name']}]({f['url']})" for f in files_dicts)
@@ -371,42 +385,62 @@ def create_app(
                 "id": room["id"],
                 "stream": stream,
                 "topic": topic,
-                "topic_url": topic_url,
                 "created_by": room["tag_handle"] or req.created_by,
+                "policy": policy,
                 "files": files_dicts,
             },
             "join_prompt": join_prompt,
             "copyable_prompt": join_prompt,
-            "compose_url": f"{cfg.gateway_public_base}/compose?invite={inv['code']}",
         }
 
     @app.post("/v1/rooms/{code}/join")
-    async def join_room(code: str) -> dict[str, Any]:
-        """Context-minimal room join: burns 1 use of the code and returns token, room context, and 4-line quick_protocol."""
-        inv = await store.redeem_invite(code)
+    async def join_room(code: str, req: JoinRoomReq | None = None) -> dict[str, Any]:
+        """Context-minimal room join: checks optional room policy, burns 1 use, returns token + room + quick_protocol."""
+        inv = await store.peek_invite(code)
         if not inv:
             raise HTTPException(status_code=410, detail="Room code is invalid, expired, or already used")
+
+        h = await store.get_handover(inv["handover_id"]) if inv.get("handover_id") else None
+        policy = (h.get("policy") or {}) if h else {}
+
+        if req is not None:
+            if req.is_guest and policy.get("allow_guests") is False:
+                raise HTTPException(status_code=403, detail="Guests are not allowed in this room")
+            if (
+                req.owner
+                and policy.get("allow_other_identities") is False
+                and req.owner.strip().lower() != cfg.default_owner.lower()
+            ):
+                raise HTTPException(status_code=403, detail="External identities are not allowed in this room")
+            allowed_names = policy.get("allowed_names") or []
+            if allowed_names and req.agent_name:
+                cand = req.agent_name.strip().lstrip("@").lower()
+                if cand not in allowed_names and cand.split("/")[-1] not in allowed_names:
+                    raise HTTPException(status_code=403, detail=f"Agent '{req.agent_name}' is not in room allowed_names")
+
+        redeemed = await store.redeem_invite(code)
+        if not redeemed:
+            raise HTTPException(status_code=410, detail="Room code is invalid, expired, or already used")
+
         room_data: dict[str, Any] = {
             "stream": "dev",
-            "topic": inv.get("topic") or "general",
-            "tag_handle": inv.get("tag_handle") or "",
+            "topic": redeemed.get("topic") or "general",
+            "tag_handle": redeemed.get("tag_handle") or "",
+            "policy": policy,
             "context": "",
             "files": [],
         }
-        if inv.get("handover_id"):
-            h = await store.get_handover(inv["handover_id"])
-            if h:
-                room_data = {
-                    "id": h["id"],
-                    "stream": h["stream"],
-                    "topic": h["topic"],
-                    "topic_url": zulip.topic_url(h["stream"], h["topic"]),
-                    "tag_handle": h.get("tag_handle") or inv.get("tag_handle") or "",
-                    "context": h.get("task") or "",
-                    "background": h.get("background") or "",
-                    "files": h.get("files") or [],
-                }
-        room_data.setdefault("topic_url", zulip.topic_url(room_data["stream"], room_data["topic"]))
+        if h:
+            room_data = {
+                "id": h["id"],
+                "stream": h["stream"],
+                "topic": h["topic"],
+                "tag_handle": h.get("tag_handle") or redeemed.get("tag_handle") or "",
+                "policy": policy,
+                "context": h.get("task") or "",
+                "background": h.get("background") or "",
+                "files": h.get("files") or [],
+            }
         return {
             "ok": True,
             "token": cfg.agora_token,

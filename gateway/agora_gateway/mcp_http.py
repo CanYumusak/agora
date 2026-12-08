@@ -213,6 +213,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     },
                     "default": [],
                 },
+                "allow_guests": {"type": "boolean", "default": True},
+                "allow_other_identities": {"type": "boolean", "default": True},
+                "allowed_names": {"type": "array", "items": {"type": "string"}, "default": []},
                 "max_uses": {"type": "integer", "default": 1},
                 "ttl_seconds": {"type": "integer", "default": 86400},
             },
@@ -567,6 +570,11 @@ async def _dispatch_tool(
         created_by = args.get("agent_id", "")
         files_list = list(args.get("files") or [])
         context = (args.get("context") or "").strip()
+        policy = {
+            "allow_guests": bool(args.get("allow_guests", True)),
+            "allow_other_identities": bool(args.get("allow_other_identities", True)),
+            "allowed_names": [n.strip().lstrip("@").lower() for n in (args.get("allowed_names") or []) if n and n.strip()],
+        }
         room = await store.create_handover(
             title=topic,
             stream=stream,
@@ -574,6 +582,7 @@ async def _dispatch_tool(
             task=context or f"Collaborate in #{stream} > {topic}.",
             background="",
             files=files_list,
+            policy=policy,
             created_by=created_by,
             tag_handle=created_by,
         )

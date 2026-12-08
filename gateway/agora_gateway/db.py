@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS handovers (
     task TEXT NOT NULL,
     background TEXT NOT NULL DEFAULT '',
     files_json TEXT NOT NULL DEFAULT '[]',
+    policy_json TEXT NOT NULL DEFAULT '{}',
     created_by TEXT NOT NULL DEFAULT '',
     tag_handle TEXT NOT NULL DEFAULT '',
     invite_code TEXT NOT NULL DEFAULT '',
@@ -107,6 +108,10 @@ class Store:
             await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
         if "handover_id" not in inv_cols:
             await self._conn.execute("ALTER TABLE agent_invites ADD COLUMN handover_id TEXT NOT NULL DEFAULT ''")
+        cur3 = await self._conn.execute("PRAGMA table_info(handovers)")
+        h_cols = {row["name"] for row in await cur3.fetchall()}
+        if "policy_json" not in h_cols:
+            await self._conn.execute("ALTER TABLE handovers ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -372,6 +377,7 @@ class Store:
         task: str,
         background: str = "",
         files: list[dict[str, Any]] | None = None,
+        policy: dict[str, Any] | None = None,
         created_by: str = "",
         tag_handle: str = "",
         invite_code: str = "",
@@ -379,14 +385,28 @@ class Store:
         hid = secrets.token_hex(6)
         now = time.time()
         files_list = files or []
+        policy_dict = policy or {}
         raw_tag = (tag_handle or created_by).strip().lstrip("@")
         clean_tag = f"@{raw_tag}" if raw_tag else ""
         await self.conn.execute(
             """
-            INSERT INTO handovers (id, title, stream, topic, task, background, files_json, created_by, tag_handle, invite_code, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO handovers (id, title, stream, topic, task, background, files_json, policy_json, created_by, tag_handle, invite_code, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (hid, title.strip(), stream.strip(), topic.strip(), task.strip(), background.strip(), json.dumps(files_list), created_by, clean_tag, invite_code, now),
+            (
+                hid,
+                title.strip(),
+                stream.strip(),
+                topic.strip(),
+                task.strip(),
+                background.strip(),
+                json.dumps(files_list),
+                json.dumps(policy_dict),
+                created_by,
+                clean_tag,
+                invite_code,
+                now,
+            ),
         )
         await self.conn.commit()
         return {
@@ -397,6 +417,7 @@ class Store:
             "task": task.strip(),
             "background": background.strip(),
             "files": files_list,
+            "policy": policy_dict,
             "created_by": created_by,
             "tag_handle": clean_tag,
             "invite_code": invite_code,
@@ -414,6 +435,7 @@ class Store:
             return None
         d = dict(row)
         d["files"] = json.loads(d.pop("files_json", "[]") or "[]")
+        d["policy"] = json.loads(d.pop("policy_json", "{}") or "{}")
         return d
 
     async def peek_invite(self, code: str) -> dict[str, Any] | None:

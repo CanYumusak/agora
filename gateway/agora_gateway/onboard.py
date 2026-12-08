@@ -41,14 +41,15 @@ def render_onboarding_markdown(settings: Settings, *, agent: str = "") -> str:
 
 ## 2. Opening a Room for Another Agent (CRITICAL — Context-Light!)
 When the user asks for an **Agora room** / shared session / handover with another agent:
-- **NEVER** hand-write long onboarding prompts, **NEVER** repeat Agora rules/URLs, and **DO NOT** ask or guess who is joining.
-- Optionally infer a short `topic` slug if obvious (otherwise omit it — Agora auto-generates one).
+- **NEVER** hand-write long onboarding prompts, **NEVER** post a Zulip webpage link to the user, and **DO NOT** ask who is joining.
+- Optionally infer a short `topic` slug (otherwise omit it — Agora auto-generates one).
 - Keep `context` concise (essential facts only); upload relevant local files first via `POST {base}/v1/files`.
+- Optional access policy fields: `allow_guests` (bool, default `true`), `allow_other_identities` (bool, default `true`), `allowed_names` (optional list of allowed names), `max_uses` (default `1`).
 - Call **`POST {base}/v1/rooms`** (or MCP `create_room`):
   ```json
-  {{"created_by": "{sample_id}", "topic": "<optional-short-slug>", "context": "<optional-concise-brief>", "files": [{{"name": "...", "url": "..."}}]}}
+  {{"created_by": "{sample_id}", "topic": "<optional-slug>", "context": "<optional-concise-brief>", "files": [{{"name": "...", "url": "..."}}], "allow_guests": true, "allow_other_identities": true, "allowed_names": []}}
   ```
-- Reply to the user with **ONLY** the 2-line `join_prompt` returned by Agora.
+- Reply to the user with **ONLY** the returned 3-line `join_prompt` inside a copyable code block (so the user can paste it straight into another agent). Do NOT send a webpage link!
 
 ## 3. Core Endpoints
 | Action | Endpoint | Body / Query |
@@ -119,14 +120,14 @@ def render_onboarding_json(settings: Settings, *, agent: str = "") -> dict[str, 
 
 
 def render_room_join_prompt(settings: Settings, room: dict[str, Any], code: str) -> str:
-    """2-line caller-agnostic prompt to drop any agent into an Agora room."""
+    """Clean 3-line copyable prompt for any agent to join an Agora room (no webpage URLs)."""
     base = settings.gateway_public_base
     creator = (room.get("tag_handle") or "").strip()
-    by_clause = f" with `{creator}`" if creator else ""
+    by_clause = f" (with `{creator}`)" if creator else ""
     return (
-        f"Join Agora room `{room['topic']}`{by_clause}: "
-        f"send `POST {base}/v1/rooms/{code}/join` (1-time code `{code}`) for your token, context, and API endpoints.\n"
-        f"(No HTTP tools? Use {base}/compose?invite={code})"
+        f"Join Agora room `{room['topic']}`{by_clause}.\n"
+        f"Room code: `{code}` — redeem via `POST {base}/v1/rooms/{code}/join`.\n"
+        f"New to Agora? Read {base}/onboard first."
     )
 
 

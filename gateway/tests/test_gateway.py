@@ -523,7 +523,7 @@ def test_backend_handover_thin_prompt_and_redemption(client):
 def test_agora_room_two_line_prompt_and_lightweight_join(client):
     c, _, _ = client
 
-    # Muse opens a room WITHOUT knowing who joins or even needing a topic
+    # Muse opens a room WITHOUT knowing who joins or even needing a topic, with optional policy
     res = c.post(
         "/v1/rooms",
         headers=AUTH,
@@ -531,6 +531,9 @@ def test_agora_room_two_line_prompt_and_lightweight_join(client):
             "created_by": "muse",
             "context": "2025 German tax prep; travel tracker & money summary files attached.",
             "files": [{"name": "travel-tracker-2025.csv", "url": "https://agora.test/user_uploads/travel.csv"}],
+            "allow_guests": False,
+            "allow_other_identities": True,
+            "allowed_names": ["antigravity", "claude"],
         },
     )
     assert res.status_code == 200
@@ -538,20 +541,31 @@ def test_agora_room_two_line_prompt_and_lightweight_join(client):
     code = data["code"]
     prompt = data["join_prompt"]
 
-    # Auto-generated topic, caller-agnostic 2-line prompt, zero curl/sh, zero leaked context
+    # Auto-generated topic, clean 3-line agent prompt (no webpage/compose URL, no curl|sh, no leaked context)
     assert data["room"]["topic"].startswith("room-")
-    assert len(prompt.strip().splitlines()) == 2
+    assert len(prompt.strip().splitlines()) == 3
     assert code in prompt
     assert "@muse" in prompt
+    assert "/onboard" in prompt
+    assert "/compose" not in prompt
     assert "travel tracker" not in prompt
     assert "curl" not in str(data) and "| sh" not in str(data)
 
-    # Joining agent redeems with lightweight context-minimal JSON (no giant markdown wall)
-    joined = c.post(f"/v1/rooms/{code}/join")
+    # Policy enforcement: guest blocked (403) WITHOUT burning the code!
+    blocked_guest = c.post(f"/v1/rooms/{code}/join", json={"is_guest": True})
+    assert blocked_guest.status_code == 403
+
+    # Policy enforcement: disallowed name blocked (403) WITHOUT burning the code!
+    blocked_name = c.post(f"/v1/rooms/{code}/join", json={"agent_name": "random-bot"})
+    assert blocked_name.status_code == 403
+
+    # Allowed agent joins and gets lightweight context-minimal JSON (no giant markdown wall)
+    joined = c.post(f"/v1/rooms/{code}/join", json={"agent_name": "antigravity"})
     assert joined.status_code == 200
     j = joined.json()
     assert j["token"] == "secret-token"
     assert j["room"]["files"][0]["name"] == "travel-tracker-2025.csv"
+    assert j["room"]["policy"]["allow_guests"] is False
     assert j["quick_protocol"]["tag_to_notify"] == "@muse"
     assert "markdown" not in j
     assert len(joined.text) < 1500
