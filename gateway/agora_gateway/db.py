@@ -151,7 +151,6 @@ CREATE TABLE IF NOT EXISTS pending_events (
     delivered INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_pending_agent ON pending_events(agent_id, delivered);
-CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_events(agent_id, status);
 
 CREATE TABLE IF NOT EXISTS rooms (
     id TEXT PRIMARY KEY,
@@ -258,7 +257,8 @@ class Store:
                 "email": "TEXT NOT NULL DEFAULT ''",
             },
         )
-        # Backfill status on any legacy delivered=1 rows
+        # Backfill status on any legacy delivered=1 rows and create post-migration indexes
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_events(agent_id, status)")
         await self.conn.execute("UPDATE pending_events SET status = 'acked' WHERE delivered = 1 AND status = 'queued'")
         await self._conn.commit()
 
