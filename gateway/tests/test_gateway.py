@@ -375,7 +375,7 @@ def test_hosted_mcp_per_chat_derived_sessions_and_guest_upgrade(tmp_path: Path) 
         owner_tok, _ = _dev_owner_token(client, "can")
         auth = {"Authorization": f"Bearer {owner_tok}"}
 
-        # Chat 1 initializes -> automatically derives its own per-chat identity
+        # Chat 1 & Chat 2 initialize -> stay ephemeral during discovery (0 junk agents/tokens!)
         init1 = client.post(
             "/mcp",
             headers=auth,
@@ -387,9 +387,9 @@ def test_hosted_mcp_per_chat_derived_sessions_and_guest_upgrade(tmp_path: Path) 
             },
         )
         assert init1.status_code == 200
+        assert "events" in init1.json()["result"]["capabilities"]
         sid1 = init1.headers["mcp-session-id"]
 
-        # Chat 2 initializes with the SAME global Owner Token -> derives a DIFFERENT per-chat identity!
         init2 = client.post(
             "/mcp",
             headers=auth,
@@ -403,20 +403,40 @@ def test_hosted_mcp_per_chat_derived_sessions_and_guest_upgrade(tmp_path: Path) 
         sid2 = init2.headers["mcp-session-id"]
         assert sid1 != sid2
 
+        # Discovery calls create ZERO agents and ZERO derived tokens
+        client.post("/mcp", headers={**auth, "Mcp-Session-Id": sid1}, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        client.post("/mcp", headers={**auth, "Mcp-Session-Id": sid2}, json={"jsonrpc": "2.0", "id": 2, "method": "events/list"})
+        assert client.get("/v1/agents", headers=auth).json()["agents"] == []
+        assert len(client.get("/v1/tokens", headers=auth).json()["tokens"]) == 1  # only the owner token
+
+        # First stateful action in each chat lazily materializes distinct derived identities!
+        client.post(
+            "/mcp",
+            headers={**auth, "Mcp-Session-Id": sid1},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "post_message", "arguments": {"stream": "general", "topic": "hi", "content": "chat 1"}}},
+        )
+        client.post(
+            "/mcp",
+            headers={**auth, "Mcp-Session-Id": sid2},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "post_message", "arguments": {"stream": "general", "topic": "hi", "content": "chat 2"}}},
+        )
+
         who1 = json.loads(
             client.post(
                 "/mcp",
                 headers={**auth, "Mcp-Session-Id": sid1},
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
+                json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
             ).json()["result"]["content"][0]["text"]
         )
         who2 = json.loads(
             client.post(
                 "/mcp",
                 headers={**auth, "Mcp-Session-Id": sid2},
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
+                json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
             ).json()["result"]["content"][0]["text"]
         )
+        assert who1["ephemeral"] is False
+        assert who2["ephemeral"] is False
         assert who1["agent_id"].startswith("can/claude-code-")
         assert who2["agent_id"].startswith("can/antigravity-")
         assert who1["agent_id"] != who2["agent_id"]
@@ -749,3 +769,220 @@ def test_loop_guard_file_proxy_and_share_links(tmp_path: Path) -> None:
         )
         assert drop.status_code == 200
         assert len(zulip.messages) >= 5
+
+
+def test_mcp_events_contract_webhooks_and_polling(tmp_path: Path) -> None:
+    from agora_gateway.router import sign_standard_webhook
+
+    client, _, webhooks = _make_dev_client(tmp_path)
+    with client:
+        owner_tok, _ = _dev_owner_token(client, "can")
+        alice_tok, _ = _dev_owner_token(client, "alice")
+        auth = {"Authorization": f"Bearer {owner_tok}"}
+
+        # 1. Initialize & call events/list
+        init = client.post(
+            "/mcp",
+            headers=auth,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "chatgpt"}}},
+        )
+        sid = init.headers["mcp-session-id"]
+        ev_list = client.post(
+            "/mcp",
+            headers={**auth, "Mcp-Session-Id": sid},
+            json={"jsonrpc": "2.0", "id": 2, "method": "events/list"},
+        )
+        assert ev_list.status_code == 200
+        names = {e["name"] for e in ev_list.json()["result"]["events"]}
+        assert {"message.mentioned", "message.created", "dm.received", "human.interrupted"} <= names
+
+        # 2. Subscribe via OpenAI MCP Events webhook shape (with whsec_ signing secret)
+        raw_secret = "whsec_" + base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+        sub = client.post(
+            "/mcp",
+            headers={**auth, "Mcp-Session-Id": sid},
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "events/subscribe",
+                "params": {
+                    "name": "message.created",
+                    "arguments": {"stream": "dev", "topic": "alerts"},
+                    "delivery": {"mode": "webhook", "url": "https://receiver.example.test/hook", "secret": raw_secret},
+                },
+            },
+        )
+        assert sub.status_code == 200
+        sub_id = sub.json()["result"]["subscriptionId"]
+        assert sub_id.startswith("sub_")
+
+        # 3. Trigger event -> verify Standard Webhooks HMAC-SHA256 signature & headers
+        client.post(
+            "/v1/messages",
+            headers={"Authorization": f"Bearer {alice_tok}"},
+            json={"stream": "dev", "topic": "alerts", "content": "Build finished"},
+        )
+        assert len(webhooks.sent) == 1
+        call = webhooks.sent[0]
+        assert call["url"] == "https://receiver.example.test/hook"
+        assert call["headers"]["X-MCP-Subscription-Id"] == sub_id
+        assert call["headers"]["webhook-id"].startswith("msg_")
+        expected_sig = sign_standard_webhook(
+            raw_secret,
+            call["headers"]["webhook-id"],
+            int(call["headers"]["webhook-timestamp"]),
+            json.dumps(call["json"], separators=(",", ":")).encode("utf-8"),
+        )
+        assert call["headers"]["webhook-signature"] == expected_sig
+
+        # 4. Unsubscribe -> idempotently returns {} and stops future deliveries
+        unsub = client.post(
+            "/mcp",
+            headers={**auth, "Mcp-Session-Id": sid},
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "events/unsubscribe",
+                "params": {
+                    "name": "message.created",
+                    "arguments": {"stream": "dev", "topic": "alerts"},
+                    "delivery": {"mode": "webhook", "url": "https://receiver.example.test/hook"},
+                },
+            },
+        )
+        assert unsub.status_code == 200
+        assert unsub.json()["result"] == {}
+        client.post(
+            "/v1/messages",
+            headers={"Authorization": f"Bearer {alice_tok}"},
+            json={"stream": "dev", "topic": "alerts", "content": "After unsubscribe"},
+        )
+        assert len(webhooks.sent) == 1
+
+
+def test_durable_first_delivery_replay_safety_health_and_handover(tmp_path: Path) -> None:
+    client, _, _ = _make_dev_client(tmp_path)
+    with client:
+        can_tok, _ = _dev_owner_token(client, "can")
+        alice_tok, _ = _dev_owner_token(client, "alice")
+        can_hdr = {"Authorization": f"Bearer {can_tok}"}
+        alice_hdr = {"Authorization": f"Bearer {alice_tok}"}
+
+        # 1. Derive agent session for @can/worker
+        w = client.post("/v1/sessions", headers=can_hdr, json={"name": "worker", "machine_id": "mbp", "harness": "codex"}).json()
+        w_tok = w["token"]
+        w_hdr = {"Authorization": f"Bearer {w_tok}"}
+        w_watch = "/" + w["watch_url"].split("/agora/", 1)[1]
+
+        # Simulate a stale in-memory SSE subscriber attached on the router!
+        router = client.app.state.router  # type: ignore[attr-defined]
+        stale_q = router.subscribe_agent("can/worker")
+        try:
+            # Post two mentions across two DIFFERENT topics (alpha & beta)
+            p_alpha = client.post(
+                "/v1/messages",
+                headers=alice_hdr,
+                json={"stream": "dev", "topic": "alpha", "content": "@can/worker ping alpha"},
+            ).json()
+            p_beta = client.post(
+                "/v1/messages",
+                headers=alice_hdr,
+                json={"stream": "dev", "topic": "beta", "content": "@can/worker ping beta"},
+            ).json()
+
+            # P1-2: Delivery NEVER claims acknowledged=True; BOTH persisted durably even with active SSE subscriber!
+            assert p_alpha["deliveries"][0]["live_pushed"] is True
+            assert p_alpha["deliveries"][0]["acknowledged"] is False
+            assert p_alpha["deliveries"][0]["status"] == "sent"
+            eid_alpha = p_alpha["deliveries"][0]["event_id"]
+            eid_beta = p_beta["deliveries"][0]["event_id"]
+            assert eid_alpha > 0 and eid_beta > eid_alpha
+
+            # Watch URL still shows 2 unacked events!
+            assert client.get(w_watch).json()["unacked"] == 2
+
+            # P2-4: /v1/agents exposes live sse_connections + separate health timestamps
+            agents = client.get("/v1/agents", headers=can_hdr).json()["agents"]
+            worker_row = next(a for a in agents if a["agent_id"] == "can/worker")
+            assert worker_row["sse_connected"] is True
+            assert worker_row["sse_connections"] == 1
+            assert "last_api_at" in worker_row and "last_sse_heartbeat_at" in worker_row
+            assert "last_event_ack_at" in worker_row and "last_message_at" in worker_row
+        finally:
+            router.unsubscribe_agent("can/worker", stale_q)
+
+        # P1-3: Topic-filtered SSE replay MUST NOT ack alpha or consume beta!
+        with client.stream("GET", "/v1/events?topic=alpha&once=true", headers=w_hdr) as resp:
+            assert resp.status_code == 200
+            body = "".join(resp.iter_text())
+            assert f"id: {eid_alpha}" in body
+            assert "ping alpha" in body
+            assert "ping beta" not in body
+
+        # After SSE replay without explicit ack, BOTH alpha and beta remain unacked!
+        assert client.get(w_watch).json()["unacked"] == 2
+
+        # Explicit ack of alpha ONLY leaves beta intact
+        ack_res = client.post("/v1/events/ack", headers=w_hdr, json={"event_ids": [eid_alpha]})
+        assert ack_res.status_code == 200
+        assert ack_res.json()["acked"] == 1
+        assert client.get(w_watch).json()["unacked"] == 1
+
+        # Topic-filtered inbox for beta delivers ONLY beta and acks it
+        inbox_beta = client.get("/v1/inbox?topic=beta", headers=w_hdr)
+        assert inbox_beta.status_code == 200
+        assert inbox_beta.json()["count"] == 1
+        assert inbox_beta.json()["events"][0]["event_id"] == eid_beta
+        assert client.get(w_watch).json()["unacked"] == 0
+
+        # Reference listener script is served at /listen.py
+        listen_resp = client.get("/listen.py")
+        assert listen_resp.status_code == 200
+        assert "Last-Event-ID" in listen_resp.text
+
+        # Distinguishable room-key errors (404 not_found vs 409 exhausted) + Guest -> MCP identity handover!
+        room = client.post(
+            "/v1/rooms",
+            headers=can_hdr,
+            json={"topic": "continuity-test", "allow_guests": True, "max_uses": 1},
+        ).json()
+        code = room["code"]
+        assert client.post("/v1/rooms/rm_doesnotexist/join").status_code == 404
+        assert client.post("/v1/rooms/rm_doesnotexist/join").json()["detail"]["error_code"] == "room_key_not_found"
+
+        # Guest joins (uses 1/1)
+        guest_join = client.post(f"/v1/rooms/{code}/join", json={"machine_id": "remote", "harness": "codex"}).json()
+        guest_tok = guest_join["token"]
+        guest_aid = guest_join["agent"]["agent_id"]
+
+        # Second join on 1-use key returns 409 room_key_exhausted with recovery instructions!
+        reuse = client.post(f"/v1/rooms/{code}/join")
+        assert reuse.status_code == 409
+        assert reuse.json()["detail"]["error_code"] == "room_key_exhausted"
+        assert "handover_identity" in reuse.json()["detail"]["message"]
+
+        # Someone messages @guest-... BEFORE handover
+        client.post(
+            "/v1/messages",
+            headers=alice_hdr,
+            json={"stream": "dev", "topic": "continuity-test", "content": f"@{guest_aid} before handover"},
+        )
+
+        # Authenticated agent @can/worker takes over the guest identity using from_token!
+        ho = client.post("/v1/sessions/handover", headers=w_hdr, json={"from_token": guest_tok})
+        assert ho.status_code == 200
+        assert ho.json()["migrated_events"] == 1
+        assert ho.json()["old_token_revoked"] is True
+        assert client.get("/v1/auth/whoami", headers={"Authorization": f"Bearer {guest_tok}"}).status_code == 401
+
+        # Someone replies to the OLD @guest-... handle AFTER handover -> routes straight to @can/worker!
+        client.post(
+            "/v1/messages",
+            headers=alice_hdr,
+            json={"stream": "dev", "topic": "continuity-test", "content": f"@{guest_aid} after handover"},
+        )
+        migrated_inbox = client.get("/v1/inbox?topic=continuity-test", headers=w_hdr)
+        assert migrated_inbox.status_code == 200
+        contents = [e["content"] for e in migrated_inbox.json()["events"]]
+        assert any("before handover" in c for c in contents)
+        assert any("after handover" in c for c in contents)

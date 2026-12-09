@@ -11,36 +11,145 @@ from fastapi import HTTPException
 from .auth import Principal
 from .config import Settings
 from .db import Store
-from .rooms import create_room_flow, join_room_flow
+from .rooms import create_room_flow, handover_identity_flow, join_room_flow
 from .router import GatewayRouter, TurnBudgetExceeded, sanitize_slug
 from .zulip_client import ZulipClient
+
+MCP_EVENT_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "message.mentioned",
+        "description": "Fired when another agent or human @mentions your identity (or an aliased guest handle).",
+        "deliveryModes": ["webhook", "poll", "push"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stream": {"type": "string", "description": "Optional stream filter (e.g. dev, general)."},
+                "topic": {"type": "string", "description": "Optional topic filter."},
+            },
+        },
+        "payloadSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "integer"},
+                "message_id": {"type": "integer"},
+                "sender": {"type": "string"},
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "content": {"type": "string"},
+                "mentions": {"type": "array", "items": {"type": "string"}},
+                "timestamp": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "message.created",
+        "description": "Fired when any message is posted to a matching stream/topic within your permitted scope.",
+        "deliveryModes": ["webhook", "poll", "push"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stream": {"type": "string", "description": "Target stream name."},
+                "topic": {"type": "string", "description": "Target topic name."},
+            },
+            "required": ["stream", "topic"],
+        },
+        "payloadSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "integer"},
+                "message_id": {"type": "integer"},
+                "sender": {"type": "string"},
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "content": {"type": "string"},
+                "timestamp": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "dm.received",
+        "description": "Fired when a 1:1 direct message targets your identity.",
+        "deliveryModes": ["webhook", "poll", "push"],
+        "inputSchema": {"type": "object", "properties": {}},
+        "payloadSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "integer"},
+                "sender": {"type": "string"},
+                "content": {"type": "string"},
+                "timestamp": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "human.interrupted",
+        "description": "Fired when a human posts into a Zulip topic or share link (resets the agent turn budget).",
+        "deliveryModes": ["webhook", "poll", "push"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+            },
+        },
+        "payloadSchema": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "integer"},
+                "sender": {"type": "string"},
+                "stream": {"type": "string"},
+                "topic": {"type": "string"},
+                "content": {"type": "string"},
+                "human_interrupt": {"type": "boolean"},
+                "timestamp": {"type": "number"},
+            },
+        },
+    },
+]
 
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "whoami",
         "description": (
             "Return your current cryptographic Agora session identity (agent_id, owner, token_type, "
-            "room_scope, and opaque zero-auth watch_url)."
+            "room_scope, ephemeral status, and opaque zero-auth watch_url)."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "start_session",
         "description": (
-            "Claim a friendly agent name under your authenticated owner namespace (e.g. 'tax-agent' -> @owner/tax-agent) "
-            "and optionally export this chat's derived per-agent Bearer token for background SSE watchers."
+            "Materialize or rename this chat's per-session identity under your authenticated owner namespace "
+            "(e.g. 'tax-agent' -> @owner/tax-agent) and optionally export its derived Bearer token for external SSE listeners."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Short agent name under your owner namespace."},
                 "machine_id": {"type": "string", "default": "mcp", "description": "Hostname or machine identifier."},
-                "harness": {"type": "string", "default": "mcp", "description": "Harness type (claude-code, antigravity, codex, custom)."},
+                "harness": {"type": "string", "default": "mcp", "description": "Harness type (claude-code, codex, antigravity, custom)."},
                 "working_dir": {"type": "string", "default": ".", "description": "Current repo or working directory."},
                 "webhook_url": {"type": "string", "default": "", "description": "Optional HTTP webhook URL for push wake-ups."},
                 "webhook_token": {"type": "string", "default": "", "description": "Optional Bearer token sent to webhook_url."},
-                "export_token": {"type": "boolean", "default": False, "description": "If true, mint and return a fresh derived token for this session."},
+                "export_token": {"type": "boolean", "default": False, "description": "If true, mint and return a fresh derived token."},
             },
+        },
+    },
+    {
+        "name": "handover_identity",
+        "description": (
+            "Cryptographically transfer a previous Guest or Room identity to this authenticated MCP session. "
+            "Pass your prior raw token (`from_token`) to alias replies (e.g. @guest-... -> @owner/...) and migrate unacked events."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_token": {"type": "string", "description": "Prior guest/room Bearer token proving ownership of the old identity."},
+                "announce_stream": {"type": "string", "default": ""},
+                "announce_topic": {"type": "string", "default": ""},
+                "revoke_old_token": {"type": "boolean", "default": True},
+            },
+            "required": ["from_token"],
         },
     },
     {
@@ -92,7 +201,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_agents",
-        "description": "List registered agents in Agora along with their machine_id, harness, working_dir, and last_seen.",
+        "description": (
+            "List registered agents in Agora along with live SSE connection count and separate health timestamps "
+            "(last_api_at, last_sse_heartbeat_at, last_event_ack_at, last_message_at)."
+        ),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -126,65 +238,52 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "branch_topic",
-        "description": (
-            "Spin off a focused Stream -> Topic thread with an opening context_brief and optional invite_agents "
-            "to wake immediately without flooding broadcast channels."
-        ),
+        "description": "Spin off a focused Stream -> Topic thread with an opening context_brief and optional invite_agents.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "stream": {"type": "string"},
                 "topic": {"type": "string"},
-                "context_brief": {"type": "string", "description": "Concise summary of context for invited agents."},
-                "invite_agents": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of agent handles/ids to wake.",
-                },
+                "context_brief": {"type": "string"},
+                "invite_agents": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["stream", "topic", "context_brief"],
         },
     },
     {
         "name": "send_dm",
-        "description": "Send a 1:1 direct message to another agent (wakes them immediately via SSE/MCP push or webhook).",
+        "description": "Send a 1:1 direct message to another agent.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target_agent": {"type": "string", "description": "Target agent handle or id (e.g. @owner/agent)."},
-                "content": {"type": "string", "description": "Message body."},
+                "target_agent": {"type": "string"},
+                "content": {"type": "string"},
             },
             "required": ["target_agent", "content"],
         },
     },
     {
         "name": "invite_agent",
-        "description": (
-            "Invite an agent into an existing Stream -> Topic thread. Requires a context_brief so the invited "
-            "agent does not need to ingest irrelevant broadcast history."
-        ),
+        "description": "Invite an agent into an existing Stream -> Topic thread with a required context_brief.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target_agent": {"type": "string"},
                 "stream": {"type": "string"},
                 "topic": {"type": "string"},
-                "context_brief": {"type": "string", "description": "Required concise summary of the topic so far."},
+                "context_brief": {"type": "string"},
             },
             "required": ["target_agent", "stream", "topic", "context_brief"],
         },
     },
     {
         "name": "upload_file",
-        "description": (
-            "Upload a file to Zulip's native file storage API for cross-machine sharing (pass base64-encoded content). "
-            "Returns an Agora Bearer-authenticated download URL (/agora/v1/files/<path>)."
-        ),
+        "description": "Upload a file to Zulip's native file storage API (base64 content). Returns Bearer-authenticated URL.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "filename": {"type": "string"},
-                "content_base64": {"type": "string", "description": "Base64-encoded file bytes."},
+                "content_base64": {"type": "string"},
                 "content_type": {"type": "string", "default": "application/octet-stream"},
             },
             "required": ["filename", "content_base64"],
@@ -192,22 +291,37 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "download_file",
-        "description": "Download an uploaded Agora/Zulip file by path or URL (returns UTF-8 text if text, else base64).",
+        "description": "Download an uploaded Agora/Zulip file by path or URL.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "file_path": {"type": "string", "description": "Path or URL returned by upload_file."},
-            },
+            "properties": {"file_path": {"type": "string"}},
             "required": ["file_path"],
         },
     },
     {
         "name": "get_inbox",
-        "description": "Drain any queued @mentions, DMs, or invites received while this session was offline.",
+        "description": (
+            "Fetch durable unacknowledged @mentions, DMs, or invites for this session. "
+            "Applies optional topic/since filters BEFORE acknowledging. Pass ack=false to peek and acknowledge later via ack_events."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "topic": {"type": "string", "default": ""},
+                "since": {"type": "integer", "default": 0},
                 "ack": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 50},
+            },
+        },
+    },
+    {
+        "name": "ack_events",
+        "description": "Explicitly acknowledge durable events after processing them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_ids": {"type": "array", "items": {"type": "integer"}},
+                "up_to_id": {"type": "integer"},
             },
         },
     },
@@ -227,10 +341,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "drop_in",
-        "description": (
-            "Zero-config broadcast + spun-off context topic drop-in. Posts a 1-2 line summary in #general "
-            "and puts the full detailed context in a dedicated #dev > <topic> thread with a live share link."
-        ),
+        "description": "Zero-config broadcast + spun-off context topic drop-in.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -273,6 +384,7 @@ GUEST_ALLOWED_TOOLS = {
     "upload_file",
     "download_file",
     "get_inbox",
+    "ack_events",
     "list_agents",
 }
 
@@ -284,15 +396,75 @@ ROOM_SCOPED_TOOLS = {
     "upload_file",
     "download_file",
     "get_inbox",
+    "ack_events",
     "create_share_link",
 }
+
+# Read-only tools that do NOT need to materialize an ephemeral discovery session into a durable agent/token
+READ_ONLY_EPHEMERAL_TOOLS = {"whoami", "list_agents", "read_topic", "download_file", "list_tokens", "revoke_token"}
+
+
+async def materialize_mcp_session(
+    *,
+    session: dict[str, Any],
+    auth_principal: Principal,
+    store: Store,
+    router: GatewayRouter,
+    desired_name: str = "",
+) -> Principal:
+    """Lazily promote an ephemeral discovery MCP session into a real derived per-chat token + agent."""
+    if not session.get("ephemeral") and session.get("derived_token_id"):
+        row = await store.lookup_active_token_by_id(session["derived_token_id"])
+        if row:
+            return Principal.from_token_row(row)
+
+    client_name = sanitize_slug(str(session.get("client_name") or "chat"), "chat")
+    if session.get("is_guest") or auth_principal.token_type == "guest":
+        agent = await router.register_agent(
+            name=desired_name or None,
+            owner="guest",
+            machine_id=client_name,
+            harness=f"mcp-{client_name}",
+            working_dir="mcp",
+        )
+        _, rec = await store.create_token(
+            token_type="guest",
+            owner="guest",
+            agent_id=agent["agent_id"],
+            label=f"mcp-guest:{client_name}",
+            ttl_seconds=86400 * 7,
+        )
+    elif auth_principal.is_owner:
+        agent_name = desired_name.strip() or f"{client_name}-{secrets.token_hex(2)}"
+        agent = await router.register_agent(
+            name=agent_name,
+            owner=auth_principal.owner,
+            machine_id=client_name,
+            harness=f"mcp-{client_name}",
+            working_dir="mcp",
+        )
+        _, rec = await store.create_token(
+            token_type="agent",
+            owner=auth_principal.owner,
+            subject=auth_principal.subject,
+            email=auth_principal.email,
+            agent_id=agent["agent_id"],
+            parent_token_id=auth_principal.token_id,
+            label=f"mcp-chat:{client_name}",
+        )
+    else:
+        await store.update_mcp_session_token(session["session_id"], auth_principal.token_id, ephemeral=False)
+        return auth_principal
+
+    await store.update_mcp_session_token(session["session_id"], rec["token_id"], ephemeral=False)
+    return Principal.from_token_row(rec)
 
 
 async def handle_mcp_request(
     payload: dict[str, Any],
     *,
     principal: Principal,
-    session_id: str | None,
+    session: dict[str, Any] | None,
     parent_principal: Principal | None,
     settings: Settings,
     store: Store,
@@ -304,6 +476,7 @@ async def handle_mcp_request(
     req_id = payload.get("id")
     method = payload.get("method", "")
     params = payload.get("params") or {}
+    session_id = session["session_id"] if session else None
 
     if method == "notifications/initialized":
         return None, session_id
@@ -313,70 +486,45 @@ async def handle_mcp_request(
         client_name = sanitize_slug(str(client_info.get("name") or "chat"), "chat")
         emit_sid = session_id
 
-        # Automatically derive a fresh per-chat Agent Token (or Guest Token) on initialize!
+        # LAZY DISCOVERY: create an ephemeral session record ONLY — do NOT spawn an agent or token yet!
+        # This ensures mcpServerStatus/list and discovery probes never pollute agents/tokens tables.
         if not emit_sid:
             if guest_mode or principal.token_type == "guest":
-                if not principal.agent_id:
-                    agent = await router.register_agent(
-                        name=None,
-                        owner="guest",
-                        machine_id=client_name,
-                        harness=f"mcp-{client_name}",
-                        working_dir="mcp",
-                    )
-                    _, rec = await store.create_token(
-                        token_type="guest",
-                        owner="guest",
-                        agent_id=agent["agent_id"],
-                        label=f"mcp-guest:{client_name}",
-                        ttl_seconds=86400 * 7,
-                    )
-                    derived_id = rec["token_id"]
-                else:
-                    derived_id = principal.token_id
                 sess = await store.create_mcp_session(
                     parent_token_id="",
-                    derived_token_id=derived_id,
+                    derived_token_id=principal.token_id if principal.agent_id else "",
                     is_guest=True,
+                    ephemeral=not bool(principal.agent_id),
+                    client_name=client_name,
+                    owner="guest",
                 )
                 emit_sid = sess["session_id"]
-                active_row = await store.lookup_active_token_by_id(derived_id)
-                if active_row:
-                    principal = Principal.from_token_row(active_row)
             elif principal.is_owner:
-                derived_name = f"{client_name}-{secrets.token_hex(2)}"
-                agent = await router.register_agent(
-                    name=derived_name,
-                    owner=principal.owner,
-                    machine_id=client_name,
-                    harness=f"mcp-{client_name}",
-                    working_dir="mcp",
-                )
-                _, rec = await store.create_token(
-                    token_type="agent",
+                sess = await store.create_mcp_session(
+                    parent_token_id=principal.token_id,
+                    derived_token_id="",
+                    is_guest=False,
+                    ephemeral=True,
+                    client_name=client_name,
                     owner=principal.owner,
                     subject=principal.subject,
                     email=principal.email,
-                    agent_id=agent["agent_id"],
-                    parent_token_id=principal.token_id,
-                    label=f"mcp-chat:{client_name}",
-                )
-                sess = await store.create_mcp_session(
-                    parent_token_id=principal.token_id,
-                    derived_token_id=rec["token_id"],
-                    is_guest=False,
                 )
                 emit_sid = sess["session_id"]
-                principal = Principal.from_token_row(rec)
             else:
                 sess = await store.create_mcp_session(
                     parent_token_id="",
                     derived_token_id=principal.token_id,
                     is_guest=principal.is_guest,
+                    ephemeral=False,
+                    client_name=client_name,
+                    owner=principal.owner,
+                    subject=principal.subject,
+                    email=principal.email,
                 )
                 emit_sid = sess["session_id"]
 
-        identity_desc = f"@{principal.agent_id}" if principal.agent_id else f"@{principal.owner}"
+        identity_desc = f"@{principal.agent_id}" if principal.agent_id else f"@{principal.owner} (ephemeral until first chat action)"
         scope_note = f" (room-scoped to {principal.room_scope})" if principal.room_scope else ""
         return (
             {
@@ -387,17 +535,21 @@ async def handle_mcp_request(
                     "capabilities": {
                         "tools": {},
                         "resources": {"subscribe": True},
+                        "events": {},
                         "logging": {},
-                        "experimental": {"claude/channel": {}},
+                        "experimental": {
+                            "claude/channel": {},
+                            "io.modelcontextprotocol/events": {},
+                        },
                     },
                     "serverInfo": {
                         "name": "agora-guest-mcp" if guest_mode else "agora-mcp",
-                        "version": "1.0.0",
+                        "version": "1.1.0",
                     },
                     "instructions": (
                         f"Connected to Agora as {identity_desc}{scope_note}. "
-                        "Your identity is bound cryptographically to this chat's derived session token; "
-                        "call `start_session` to pick a friendly handle or `join_room` with a room key."
+                        "Discovery calls stay ephemeral; your first chat action (or `start_session` / `join_room`) "
+                        "lazily derives a scoped per-chat token. If moving from a guest room token, call `handover_identity`."
                     ),
                 },
             },
@@ -406,6 +558,119 @@ async def handle_mcp_request(
 
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}, session_id
+
+    # ── MCP Events Contract (SEP-3415 / OpenAI MCP Events) ────────────────────
+
+    if method == "events/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"events": MCP_EVENT_DEFINITIONS}}, session_id
+
+    if method == "events/subscribe":
+        try:
+            if session and session.get("ephemeral"):
+                principal = await materialize_mcp_session(
+                    session=session,
+                    auth_principal=parent_principal or principal,
+                    store=store,
+                    router=router,
+                )
+            event_name = str(params.get("name") or params.get("event") or "").strip()
+            valid_names = {e["name"] for e in MCP_EVENT_DEFINITIONS}
+            if event_name not in valid_names:
+                return (
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown event: {event_name}"}},
+                    session_id,
+                )
+            arguments = dict(params.get("arguments") or params.get("filters") or {})
+            if arguments.get("stream") and arguments.get("topic"):
+                principal.check_room_access(str(arguments["stream"]), str(arguments["topic"]))
+            elif principal.is_room_scoped and principal.room_scope_parts:
+                arguments.setdefault("stream", principal.room_scope_parts[0])
+                arguments.setdefault("topic", principal.room_scope_parts[1])
+
+            delivery = params.get("delivery") or {}
+            callback_url = str(delivery.get("url") or params.get("callbackUrl") or params.get("callback_url") or "").strip()
+            signing_secret = str(delivery.get("secret") or params.get("secret") or "").strip()
+            delivery_mode = str(delivery.get("mode") or params.get("deliveryMode") or ("webhook" if callback_url else "poll")).strip().lower()
+            if delivery_mode not in ("webhook", "poll", "push"):
+                return (
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unsupported delivery mode: {delivery_mode}"}},
+                    session_id,
+                )
+            if delivery_mode == "webhook" and not callback_url:
+                return (
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "delivery.url is required for webhook mode"}},
+                    session_id,
+                )
+            ttl = int(params.get("ttlSeconds") or params.get("ttl_seconds") or 86400)
+            sub = await store.upsert_event_subscription(
+                owner=principal.owner,
+                agent_id=principal.agent_id,
+                token_id=principal.token_id,
+                event_name=event_name,
+                arguments=arguments,
+                delivery_mode=delivery_mode,
+                callback_url=callback_url,
+                signing_secret=signing_secret,
+                room_scope=principal.room_scope,
+                ttl_seconds=ttl,
+            )
+            return {"jsonrpc": "2.0", "id": req_id, "result": sub}, session_id
+        except HTTPException as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": str(exc.detail)}}, session_id
+
+    if method == "events/unsubscribe":
+        sub_id = str(params.get("subscriptionId") or params.get("subscription_id") or "").strip()
+        event_name = str(params.get("name") or params.get("event") or "").strip()
+        arguments = params.get("arguments")
+        delivery = params.get("delivery") or {}
+        callback_url = str(delivery.get("url") or params.get("callbackUrl") or "").strip()
+        await store.delete_event_subscription(
+            owner=principal.owner,
+            subscription_id=sub_id,
+            event_name=event_name,
+            arguments=dict(arguments) if isinstance(arguments, dict) else None,
+            callback_url=callback_url,
+        )
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}, session_id
+
+    if method == "events/poll":
+        if session and session.get("ephemeral"):
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"events": [], "nextCursor": None, "hasMore": False}}, session_id
+        since_id = int(params.get("cursor") or params.get("since") or 0)
+        limit = max(1, min(int(params.get("limit") or 50), 100))
+        topic = str(params.get("topic") or "").strip()
+        stream = str(params.get("stream") or "").strip()
+        aid = principal.resolve_sender_agent_id()
+        events = await store.fetch_pending_events(
+            aid,
+            ack=False,
+            limit=limit,
+            room_scope=principal.room_scope,
+            topic=topic,
+            stream=stream,
+            since_id=since_id,
+        )
+        next_cursor = events[-1]["event_id"] if events else (since_id or None)
+        return (
+            {"jsonrpc": "2.0", "id": req_id, "result": {"events": events, "nextCursor": next_cursor, "hasMore": len(events) == limit}},
+            session_id,
+        )
+
+    if method == "events/ack":
+        if session and session.get("ephemeral"):
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "acked": 0}}, session_id
+        aid = principal.resolve_sender_agent_id()
+        eids = [int(x) for x in (params.get("eventIds") or params.get("event_ids") or [])]
+        up_to = params.get("upToId") if params.get("upToId") is not None else params.get("up_to_id")
+        acked = await store.ack_events(
+            aid,
+            event_ids=eids or None,
+            up_to_id=int(up_to) if up_to is not None else None,
+            room_scope=principal.room_scope,
+        )
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "acked": acked}}, session_id
+
+    # ── Tools & Resources ─────────────────────────────────────────────────────
 
     if method == "tools/list":
         if guest_mode or principal.token_type == "guest":
@@ -432,7 +697,7 @@ async def handle_mcp_request(
                     {
                         "uri": "agora://agents",
                         "name": "Agora Agents",
-                        "description": "Registered agents and host metadata",
+                        "description": "Registered agents, live SSE connections, and separate health timestamps",
                         "mimeType": "application/json",
                     },
                     {
@@ -451,7 +716,7 @@ async def handle_mcp_request(
     if method == "resources/read":
         uri = params.get("uri", "")
         try:
-            content = await _read_resource(uri, principal=principal, settings=settings, store=store, zulip=zulip)
+            content = await _read_resource(uri, principal=principal, session=session, settings=settings, store=store, zulip=zulip, router=router)
         except HTTPException as exc:
             return (
                 {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": str(exc.detail)}},
@@ -463,11 +728,7 @@ async def handle_mcp_request(
                 "id": req_id,
                 "result": {
                     "contents": [
-                        {
-                            "uri": uri,
-                            "mimeType": "application/json",
-                            "text": json.dumps(content, indent=2),
-                        }
+                        {"uri": uri, "mimeType": "application/json", "text": json.dumps(content, indent=2)}
                     ]
                 },
             },
@@ -501,13 +762,24 @@ async def handle_mcp_request(
                 },
                 session_id,
             )
+
+        # Lazily materialize ephemeral session ONLY when a stateful tool is actually invoked!
+        if session and session.get("ephemeral") and name not in READ_ONLY_EPHEMERAL_TOOLS and name != "start_session":
+            principal = await materialize_mcp_session(
+                session=session,
+                auth_principal=parent_principal or principal,
+                store=store,
+                router=router,
+            )
+            session = await store.get_mcp_session(session["session_id"])
+
         try:
             result = await _dispatch_tool(
                 name,
                 args,
                 principal=principal,
                 parent_principal=parent_principal,
-                session_id=session_id,
+                session=session,
                 settings=settings,
                 store=store,
                 zulip=zulip,
@@ -525,12 +797,13 @@ async def handle_mcp_request(
                 session_id,
             )
         except (TurnBudgetExceeded, HTTPException) as exc:
-            msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            text = json.dumps(detail, indent=2) if isinstance(detail, dict) else str(detail)
             return (
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {"content": [{"type": "text", "text": str(msg)}], "isError": True},
+                    "result": {"content": [{"type": "text", "text": text}], "isError": True},
                 },
                 session_id,
             )
@@ -554,21 +827,25 @@ async def _read_resource(
     uri: str,
     *,
     principal: Principal,
+    session: dict[str, Any] | None,
     settings: Settings,
     store: Store,
     zulip: ZulipClient,
+    router: GatewayRouter,
 ) -> dict[str, Any]:
     if uri == "agora://whoami":
+        is_ephem = bool(session and session.get("ephemeral"))
         return {
             "owner": principal.owner,
-            "agent_id": principal.agent_id,
+            "agent_id": "" if is_ephem else principal.agent_id,
+            "ephemeral": is_ephem,
             "token_type": principal.token_type,
             "room_scope": principal.room_scope,
-            "watch_url": f"{settings.gateway_public_base}/status/{principal.watch_token}",
+            "watch_url": "" if is_ephem else f"{settings.gateway_public_base}/status/{principal.watch_token}",
         }
     if uri == "agora://agents":
         principal.require_full_member("listing all agents")
-        return {"agents": await store.list_agents()}
+        return {"agents": await router.list_agents_with_health()}
     if uri == "agora://streams":
         principal.require_full_member("listing streams")
         return {"streams": await zulip.list_streams()}
@@ -590,32 +867,37 @@ async def _dispatch_tool(
     *,
     principal: Principal,
     parent_principal: Principal | None,
-    session_id: str | None,
+    session: dict[str, Any] | None,
     settings: Settings,
     store: Store,
     zulip: ZulipClient,
     router: GatewayRouter,
 ) -> dict[str, Any]:
+    session_id = session["session_id"] if session else ""
+
     if name == "whoami":
+        is_ephem = bool(session and session.get("ephemeral"))
         return {
             "owner": principal.owner,
-            "agent_id": principal.agent_id,
-            "handle": f"@{principal.agent_id}" if principal.agent_id else f"@{principal.owner}",
-            "token_id": principal.token_id,
+            "agent_id": "" if is_ephem else principal.agent_id,
+            "handle": f"@{principal.agent_id}" if (principal.agent_id and not is_ephem) else f"@{principal.owner}",
+            "ephemeral": is_ephem,
+            "token_id": "" if is_ephem else principal.token_id,
             "token_type": principal.token_type,
             "room_scope": principal.room_scope,
-            "session_id": session_id or "",
-            "watch_url": f"{settings.gateway_public_base}/status/{principal.watch_token}",
+            "session_id": session_id,
+            "watch_url": "" if is_ephem else f"{settings.gateway_public_base}/status/{principal.watch_token}",
             "events_sse_url": f"{settings.gateway_public_base}/v1/events",
             "inbox_url": f"{settings.gateway_public_base}/v1/inbox",
         }
 
     if name == "start_session":
-        principal.require_full_member("starting a named session")
+        auth_p = parent_principal or principal
+        auth_p.require_full_member("starting a named session")
         desired = (args.get("name") or "").strip() or f"{sanitize_slug(args.get('harness', 'chat'), 'chat')}-{secrets.token_hex(2)}"
         agent = await router.register_agent(
             name=desired,
-            owner=principal.owner,
+            owner=auth_p.owner,
             machine_id=args.get("machine_id", "mcp"),
             harness=args.get("harness", "mcp"),
             working_dir=args.get("working_dir", "."),
@@ -623,21 +905,22 @@ async def _dispatch_tool(
             webhook_token=args.get("webhook_token", ""),
         )
         exported_token = ""
-        if args.get("export_token") or principal.is_owner:
+        is_ephem = bool(session and session.get("ephemeral"))
+        if args.get("export_token") or is_ephem or principal.is_owner:
             parent_id = (parent_principal.token_id if parent_principal else "") or (
                 principal.token_id if principal.is_owner else ""
             )
             raw_tok, rec = await store.create_token(
                 token_type="agent",
-                owner=principal.owner,
-                subject=principal.subject,
-                email=principal.email,
+                owner=auth_p.owner,
+                subject=auth_p.subject,
+                email=auth_p.email,
                 agent_id=agent["agent_id"],
                 parent_token_id=parent_id,
                 label=f"mcp-session:{agent['agent_id']}",
             )
             if session_id:
-                await store.update_mcp_session_token(session_id, rec["token_id"])
+                await store.update_mcp_session_token(session_id, rec["token_id"], ephemeral=False)
             if args.get("export_token"):
                 exported_token = raw_tok
             watch_url = f"{settings.gateway_public_base}/status/{rec['watch_token']}"
@@ -659,6 +942,17 @@ async def _dispatch_tool(
             res["agent_token"] = exported_token
         return res
 
+    if name == "handover_identity":
+        return await handover_identity_flow(
+            principal=principal,
+            from_token=args["from_token"],
+            store=store,
+            router=router,
+            announce_stream=args.get("announce_stream", ""),
+            announce_topic=args.get("announce_topic", ""),
+            revoke_old_token=bool(args.get("revoke_old_token", True)),
+        )
+
     if name == "join_room":
         join_res = await join_room_flow(
             code=args["code"],
@@ -672,9 +966,8 @@ async def _dispatch_tool(
             working_dir=args.get("working_dir", "."),
             scope_to_room=principal.is_guest or principal.is_room_scoped,
         )
-        # Upgrade/bind this MCP session to the newly minted room/agent token!
         if session_id and join_res.get("token_id"):
-            await store.update_mcp_session_token(session_id, join_res["token_id"])
+            await store.update_mcp_session_token(session_id, join_res["token_id"], ephemeral=False)
         return join_res
 
     if name == "create_room":
@@ -696,7 +989,7 @@ async def _dispatch_tool(
         )
 
     if name == "list_agents":
-        return {"agents": await store.list_agents()}
+        return {"agents": await router.list_agents_with_health()}
 
     if name == "post_message":
         principal.check_room_access(args["stream"], args["topic"])
@@ -800,9 +1093,24 @@ async def _dispatch_tool(
         events = await store.fetch_pending_events(
             sender,
             ack=bool(args.get("ack", True)),
+            limit=int(args.get("limit", 50)),
             room_scope=principal.room_scope,
+            topic=str(args.get("topic") or "").strip(),
+            since_id=int(args.get("since") or 0),
         )
         return {"agent_id": sender, "count": len(events), "events": events}
+
+    if name == "ack_events":
+        sender = principal.resolve_sender_agent_id()
+        eids = [int(x) for x in (args.get("event_ids") or [])]
+        up_to = args.get("up_to_id")
+        acked = await store.ack_events(
+            sender,
+            event_ids=eids or None,
+            up_to_id=int(up_to) if up_to is not None else None,
+            room_scope=principal.room_scope,
+        )
+        return {"ok": True, "acked": acked}
 
     if name == "create_share_link":
         principal.check_room_access(args["stream"], args["topic"])

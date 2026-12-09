@@ -802,7 +802,7 @@ def _render_dashboard_html(
   <div class="card">
     <h2 style="margin-top:0;font-size:1.05rem;">Mint a Scoped Token</h2>
     <form method="post" action="/auth/dashboard/mint" style="display:flex;gap:10px;flex-wrap:wrap;">
-      <input name="agent_name" placeholder="agent name (e.g. muse, tax-bot)" />
+      <input name="agent_name" placeholder="agent name (e.g. reviewer, ops-bot)" />
       <select name="token_type"><option value="agent">Per-Agent Token (ag_agt_...)</option><option value="owner">Owner Token (ag_own_...)</option></select>
       <button type="submit">Mint Token</button>
     </form>

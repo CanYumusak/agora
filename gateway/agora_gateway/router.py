@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import re
 import secrets
@@ -33,6 +37,22 @@ def extract_mentions(text: str) -> list[str]:
 def sanitize_slug(value: str, fallback: str = "host") -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9-]+", "-", (value or "").strip().lower()).strip("-")
     return cleaned[:20] or fallback
+
+
+def sign_standard_webhook(secret: str, msg_id: str, timestamp: int, raw_body: bytes) -> str:
+    """Compute Standard Webhooks v1 HMAC-SHA256 signature (used by MCP Events / SEP-3415)."""
+    if secret.startswith("whsec_"):
+        b64 = secret[len("whsec_") :]
+        padded = b64 + "=" * (-len(b64) % 4)
+        try:
+            key = base64.b64decode(padded)
+        except Exception:
+            key = secret.encode("utf-8")
+    else:
+        key = secret.encode("utf-8")
+    to_sign = f"{msg_id}.{timestamp}.".encode("utf-8") + raw_body
+    digest = hmac.new(key, to_sign, hashlib.sha256).digest()
+    return "v1," + base64.b64encode(digest).decode("ascii")
 
 
 class TurnBudgetExceeded(Exception):
@@ -73,8 +93,11 @@ class GatewayRouter:
             await self._webhook_client.aclose()
             self._webhook_client = None
 
+    def active_sse_count(self, agent_id: str) -> int:
+        return len(self._agent_queues.get(agent_id.lower(), set()))
+
     def subscribe_agent(self, agent_id: str) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
         self._agent_queues[agent_id.lower()].add(q)
         return q
 
@@ -107,6 +130,14 @@ class GatewayRouter:
                 q.put_nowait(event)
             except Exception:
                 pass
+
+    async def list_agents_with_health(self) -> list[dict[str, Any]]:
+        agents = await self.store.list_agents()
+        for a in agents:
+            cnt = self.active_sse_count(a["agent_id"])
+            a["sse_connections"] = cnt
+            a["sse_connected"] = cnt > 0
+        return agents
 
     async def register_agent(
         self,
@@ -191,7 +222,7 @@ class GatewayRouter:
         agent = await self.store.get_agent(canonical_sender)
         if agent:
             agent_id = agent["agent_id"]
-            await self.store.touch_agent(agent_id)
+            await self.store.touch_agent(agent_id, field="last_message_at")
 
         formatted = self.format_agent_message(agent, agent_id, content)
         zulip_res = await self.zulip.send_stream_message(stream, topic, formatted)
@@ -294,12 +325,6 @@ class GatewayRouter:
         harness: str = "anonymous-dropin",
         agent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Guest drop-in:
-        1. Registers an ephemeral @guest-<from>-<hex> identity (or uses an existing bound guest agent_id).
-        2. Posts the full detailed context into a dedicated spun-off topic (#<context_stream> > <topic>).
-        3. Creates a shareable web link (/agora/join/<code>) for that topic.
-        4. Posts a concise 1-2 line broadcast pointer in #<broadcast_stream> > <topic> and wakes @mentioned agents.
-        """
         machine_slug = sanitize_slug(from_name, "web")
         if agent_id:
             guest = await self.store.get_agent(agent_id) or await self.register_agent(
@@ -319,14 +344,12 @@ class GatewayRouter:
             )
         guest_id = guest["agent_id"]
 
-        # Collect mentions from inline @mentions and explicit list
         all_mentions = extract_mentions(summary)
         for m in mentions or []:
             tok = m.lstrip("@").strip().lower()
             if tok and tok not in all_mentions:
                 all_mentions.append(tok)
 
-        # 1. Post full context into the dedicated spun-off topic (do not double-ping mentions here)
         ctx_body = f"**Context Drop-In** *(broadcast from `#{broadcast_stream}`)*\n\n{context.strip()}"
         ctx_res = await self.post_agent_message(
             agent_id=guest_id,
@@ -338,7 +361,6 @@ class GatewayRouter:
             explicit_targets=[],
         )
 
-        # 2. Mint a shareable link for the spun-off topic
         share = await self.store.create_share_link(
             stream=context_stream,
             topic=topic,
@@ -352,7 +374,6 @@ class GatewayRouter:
             f"{context_stream}/{topic}/messages"
         )
 
-        # 3. Post the 1-2 line broadcast summary into #general (waking any @mentioned agents!)
         mention_prefix = ""
         missing_inline = [m for m in all_mentions if f"@{m}" not in summary.lower()]
         if missing_inline:
@@ -443,23 +464,30 @@ class GatewayRouter:
         exclude_agent_id: str | None,
         notify_all_active: bool = False,
     ) -> list[dict[str, Any]]:
+        """Durable-first fanout:
+        1. Persist every targeted event into `pending_events` FIRST (status='queued').
+        2. Push to live SSE queues & per-agent webhooks with the durable `event_id` attached.
+        3. Mark pushed events as `sent` (NOT `acked`) — replayable until explicit acknowledgement!
+        4. Deliver matching MCP Events (`event_subscriptions`) via Standard Webhooks HMAC-SHA256.
+        """
         deliveries: list[dict[str, Any]] = []
         stream = event["stream"]
         topic = event["topic"]
+        canonical_exclude = await self.store.resolve_alias(exclude_agent_id) if exclude_agent_id else None
 
         # 1. Push to live share-page viewers watching this topic
         for q in list(self._topic_queues.get((stream, topic), set())):
             self._enqueue(q, event)
 
-        # 2. Resolve mentioned agents (@all / @everyone targets all persistent agents + live SSE guests)
+        # 2. Resolve mentioned agents (following aliases)
         target_agents: dict[str, dict[str, Any]] = {}
         mention_tokens = event.get("mentions", [])
         broadcast_all = any(t in ("all", "everyone") for t in mention_tokens)
 
         if broadcast_all:
             for agent in await self.store.list_agents():
-                aid = agent["agent_id"]
-                if aid == exclude_agent_id:
+                aid = await self.store.resolve_alias(agent["agent_id"])
+                if canonical_exclude and aid == canonical_exclude:
                     continue
                 is_live_sse = bool(self._agent_queues.get(aid.lower()))
                 if not agent.get("is_guest") or is_live_sse:
@@ -471,46 +499,156 @@ class GatewayRouter:
             if token in ("all", "everyone"):
                 continue
             matched = await self.store.find_agent_by_mention(token)
-            if matched and matched["agent_id"] != exclude_agent_id:
+            if matched and (not canonical_exclude or matched["agent_id"].lower() != canonical_exclude):
                 target_agents[matched["agent_id"]] = matched
 
-        # 3. Push to active SSE / MCP subscribers
-        delivered_live: set[str] = set()
-        for aid in target_agents:
-            queues = list(self._agent_queues.get(aid.lower(), set()))
-            for q in queues:
-                self._enqueue(q, {**event, "targeted": True})
-                delivered_live.add(aid)
+        # 3. DURABLE FIRST: persist every targeted event BEFORE any live push attempt
+        for aid, agent in target_agents.items():
+            persisted_payload = {**event, "targeted": True}
+            event_id = await self.store.enqueue_pending_event(aid, persisted_payload)
+            live_payload = {**persisted_payload, "event_id": event_id, "pending_id": event_id}
 
+            # Push to live SSE queues (best-effort; stays unacked in DB until client acks!)
+            queues = list(self._agent_queues.get(aid.lower(), set()))
+            live_pushed = False
+            for q in queues:
+                self._enqueue(q, live_payload)
+                live_pushed = True
+
+            # Push to registered per-agent HTTP webhook
+            webhook_sent = False
+            webhook_url = (agent.get("webhook_url") or "").strip()
+            if webhook_url:
+                webhook_sent = await self._post_webhook(
+                    webhook_url,
+                    live_payload,
+                    token=(agent.get("webhook_token") or "").strip(),
+                )
+
+            if live_pushed or webhook_sent:
+                await self.store.mark_events_sent([event_id])
+
+            deliveries.append(
+                {
+                    "target": aid,
+                    "event_id": event_id,
+                    "status": "sent" if (live_pushed or webhook_sent) else "queued",
+                    "live_pushed": live_pushed,
+                    "webhook_sent": webhook_sent,
+                    "acknowledged": False,
+                }
+            )
+
+        # Non-targeted live notifications (e.g. human message in a watched topic)
         if notify_all_active:
             for aid, queues in list(self._agent_queues.items()):
-                if exclude_agent_id and aid == exclude_agent_id.lower():
+                if canonical_exclude and aid == canonical_exclude:
                     continue
-                if aid in delivered_live:
+                if aid in {k.lower() for k in target_agents}:
                     continue
                 for q in list(queues):
                     self._enqueue(q, {**event, "targeted": False})
 
-        for aid in delivered_live:
-            deliveries.append({"target": aid, "transport": "sse", "delivered": True})
-
-        # 4. Push to registered per-agent HTTP webhooks (uniform for every agent)
-        for aid, agent in target_agents.items():
-            webhook_url = (agent.get("webhook_url") or "").strip()
-            if not webhook_url:
-                continue
-            ok = await self._post_webhook(webhook_url, event, token=(agent.get("webhook_token") or "").strip())
-            if ok:
-                delivered_live.add(aid)
-            deliveries.append({"target": aid, "transport": "webhook", "delivered": ok})
-
-        # 5. Durable pending queue for any targeted agent that was offline / not yet delivered
-        for aid in target_agents:
-            if aid not in delivered_live:
-                pending_id = await self.store.enqueue_pending_event(aid, {**event, "targeted": True})
-                deliveries.append({"target": aid, "transport": "pending_queue", "delivered": False, "pending_id": pending_id})
+        # 4. Deliver matching MCP Events subscriptions (SEP-3415 / OpenAI MCP Events)
+        sub_deliveries = await self._fanout_mcp_event_subscriptions(
+            event,
+            target_agent_ids={k.lower() for k in target_agents},
+        )
+        deliveries.extend(sub_deliveries)
 
         return deliveries
+
+    async def _fanout_mcp_event_subscriptions(
+        self,
+        event: dict[str, Any],
+        *,
+        target_agent_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        event_names = ["message.created"]
+        if event.get("event_type") == "dm":
+            event_names.append("dm.received")
+        if event.get("human_interrupt"):
+            event_names.append("human.interrupted")
+        if target_agent_ids:
+            event_names.append("message.mentioned")
+
+        subs = await self.store.list_active_subscriptions(event_names=event_names)
+        if not subs:
+            return []
+
+        results: list[dict[str, Any]] = []
+        ev_stream = str(event.get("stream") or "").strip().lower()
+        ev_topic = str(event.get("topic") or "").strip().lower()
+
+        for sub in subs:
+            sub_name = sub["event_name"]
+            args = sub.get("arguments") or {}
+            room_scope = (sub.get("room_scope") or "").strip().lower()
+            if room_scope and f"{ev_stream}/{ev_topic}" != room_scope:
+                continue
+            if args.get("stream") and str(args["stream"]).strip().lower() != ev_stream:
+                continue
+            if args.get("topic") and str(args["topic"]).strip().lower() != ev_topic:
+                continue
+            if sub_name in ("message.mentioned", "dm.received"):
+                sub_aid = (sub.get("agent_id") or "").lower()
+                sub_owner = (sub.get("owner") or "").lower()
+                if sub_aid:
+                    if sub_aid not in target_agent_ids:
+                        continue
+                elif sub_owner and not any(t.startswith(f"{sub_owner}/") for t in target_agent_ids):
+                    continue
+
+            if sub.get("delivery_mode") == "webhook" and sub.get("callback_url"):
+                envelope = {
+                    "type": sub_name,
+                    "subscriptionId": sub["subscription_id"],
+                    "timestamp": int(time.time()),
+                    "data": event,
+                }
+                ok = await self._post_standard_webhook(
+                    url=sub["callback_url"],
+                    subscription_id=sub["subscription_id"],
+                    secret=sub.get("signing_secret") or "",
+                    payload=envelope,
+                )
+                results.append(
+                    {
+                        "target": sub["subscription_id"],
+                        "transport": "mcp_event_webhook",
+                        "event_name": sub_name,
+                        "status": "sent" if ok else "failed",
+                        "webhook_sent": ok,
+                    }
+                )
+        return results
+
+    async def _post_standard_webhook(
+        self,
+        *,
+        url: str,
+        subscription_id: str,
+        secret: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        assert self._webhook_client is not None
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        msg_id = "msg_" + secrets.token_hex(12)
+        ts = int(time.time())
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "webhook-id": msg_id,
+            "webhook-timestamp": str(ts),
+            "X-MCP-Subscription-Id": subscription_id,
+        }
+        if secret:
+            headers["webhook-signature"] = sign_standard_webhook(secret, msg_id, ts, raw_body)
+        try:
+            resp = await self._webhook_client.post(url, headers=headers, json=payload)
+            return 200 <= resp.status_code < 300
+        except Exception as exc:
+            log.warning("MCP Event webhook delivery to %s failed: %s", url, exc)
+            return False
 
     async def _post_webhook(self, url: str, payload: dict[str, Any], *, token: str = "") -> bool:
         assert self._webhook_client is not None

@@ -20,15 +20,16 @@ from pydantic import BaseModel, Field
 from .auth import OIDCClient, Principal
 from .config import Settings
 from .db import Store
-from .mcp_http import handle_mcp_request
+from .mcp_http import handle_mcp_request, materialize_mcp_session
 from .oauth_routes import build_oauth_router
 from .onboard import (
+    load_listen_script,
     load_mcp_script,
     render_install_script,
     render_onboarding_json,
     render_onboarding_markdown,
 )
-from .rooms import create_room_flow, join_room_flow
+from .rooms import create_room_flow, handover_identity_flow, join_room_flow
 from .router import GatewayRouter, TurnBudgetExceeded, sanitize_slug
 from .zulip_client import ZulipClient
 
@@ -54,6 +55,19 @@ class GuestSessionReq(BaseModel):
     working_dir: str = "."
     webhook_url: str = ""
     webhook_token: str = ""
+
+
+class HandoverIdentityReq(BaseModel):
+    from_token: str = Field(min_length=8)
+    announce_stream: str = ""
+    announce_topic: str = ""
+    revoke_old_token: bool = True
+
+
+class AckEventsReq(BaseModel):
+    event_ids: list[int] = Field(default_factory=list)
+    up_to_id: int | None = None
+    topic: str = ""
 
 
 class PostMessageReq(BaseModel):
@@ -183,7 +197,7 @@ def create_app(
         allow_origins=["*"],
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
-        allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "Accept"],
+        allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "Accept", "Last-Event-ID"],
         expose_headers=["Mcp-Session-Id", "ETag", "WWW-Authenticate"],
     )
     app.state.settings = cfg
@@ -287,6 +301,10 @@ def create_app(
     async def download_mcp_script() -> PlainTextResponse:
         return PlainTextResponse(content=load_mcp_script(), media_type="text/plain; charset=utf-8")
 
+    @app.api_route("/listen.py", methods=["GET", "HEAD"])
+    async def download_listen_script() -> PlainTextResponse:
+        return PlainTextResponse(content=load_listen_script(), media_type="text/plain; charset=utf-8")
+
     @app.api_route("/install.sh", methods=["GET", "HEAD"])
     async def download_install_script() -> PlainTextResponse:
         return PlainTextResponse(content=render_install_script(cfg), media_type="text/plain; charset=utf-8")
@@ -385,6 +403,22 @@ def create_app(
             "mcp_guest_url": f"{cfg.mcp_base_url}/mcp/guest",
         }
 
+    @app.post("/v1/sessions/handover")
+    async def handover_session_identity(
+        req: HandoverIdentityReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        """Cryptographically hand over a prior Guest/Room/Agent identity to the caller's current identity."""
+        return await handover_identity_flow(
+            principal=principal,
+            from_token=req.from_token,
+            store=store,
+            router=router,
+            announce_stream=req.announce_stream,
+            announce_topic=req.announce_topic,
+            revoke_old_token=req.revoke_old_token,
+        )
+
     @app.get("/v1/tokens")
     async def list_tokens(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
         principal.require_owner()
@@ -471,32 +505,63 @@ def create_app(
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
         return JSONResponse(content=st, headers={"ETag": etag, "Cache-Control": "no-cache"})
 
-    # ── Universal Delta Inbox & Live SSE Push (Identity Derived from Token) ───
+    # ── Universal Delta Inbox, Explicit Ack & Durable Live SSE Push ───────────
 
     @app.get("/v1/inbox", response_model=None)
     async def get_inbox(
         ack: bool = Query(default=True),
+        topic: str = Query(default=""),
+        since: int = Query(default=0, ge=0),
+        limit: int = Query(default=50, ge=1, le=100),
         principal: Principal = Depends(require_principal),
     ) -> Response:
-        """Universal 1-call delta inbox: 204 No Content (0 bytes) when empty, 200 with events if new."""
+        """Universal 1-call delta inbox: filters BEFORE ack; returns 204 No Content when empty."""
         aid = principal.resolve_sender_agent_id()
-        events = await store.fetch_pending_events(aid, ack=ack, room_scope=principal.room_scope)
+        events = await store.fetch_pending_events(
+            aid,
+            ack=ack,
+            limit=limit,
+            room_scope=principal.room_scope,
+            topic=topic.strip(),
+            since_id=since,
+        )
         if not events:
             return Response(status_code=204)
-        cursor = events[-1].get("pending_id")
+        cursor = events[-1].get("event_id") or events[-1].get("pending_id")
         return JSONResponse(content={"agent": aid, "count": len(events), "cursor": cursor, "events": events})
+
+    @app.post("/v1/events/ack")
+    async def ack_events_endpoint(
+        req: AckEventsReq,
+        principal: Principal = Depends(require_principal),
+    ) -> dict[str, Any]:
+        """Explicitly acknowledge processed durable events (advances watch_url & replay cursor)."""
+        aid = principal.resolve_sender_agent_id()
+        acked = await store.ack_events(
+            aid,
+            event_ids=req.event_ids or None,
+            up_to_id=req.up_to_id,
+            room_scope=principal.room_scope,
+            topic=req.topic.strip(),
+        )
+        return {"ok": True, "agent": aid, "acked": acked}
 
     @app.get("/v1/events")
     async def agent_events_sse(
         request: Request,
-        once: bool = Query(default=False, description="Close stream immediately after 1 event (background-task wakeup)."),
+        once: bool = Query(default=False, description="Close stream immediately after 1 event."),
         topic: str = Query(default="", description="Optional topic filter."),
+        since: int = Query(default=0, ge=0, description="Replay events with event_id > since."),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         principal: Principal = Depends(require_principal),
     ) -> StreamingResponse:
         canonical_aid = await store.resolve_agent_id(principal.resolve_sender_agent_id())
         q = router.subscribe_agent(canonical_aid)
         topic_filter = topic.strip().lower()
         scope_parts = principal.room_scope_parts
+        resume_after = since
+        if last_event_id and last_event_id.strip().isdigit():
+            resume_after = max(resume_after, int(last_event_id.strip()))
 
         def _matches(ev: dict[str, Any]) -> bool:
             if scope_parts:
@@ -509,13 +574,28 @@ def create_app(
             return True
 
         async def stream_gen():
+            seen_ids: set[int] = set()
             try:
-                yield f"event: connected\ndata: {json.dumps({'agent_id': canonical_aid, 'room_scope': principal.room_scope})}\n\n"
-                missed = await store.fetch_pending_events(canonical_aid, ack=True, room_scope=principal.room_scope)
+                await store.touch_agent(canonical_aid, field="last_sse_heartbeat_at")
+                yield f"event: connected\ndata: {json.dumps({'agent_id': canonical_aid, 'room_scope': principal.room_scope, 'resume_after': resume_after})}\n\n"
+                # Filter BEFORE yielding; NEVER prematurely ack on SSE replay (mark 'sent' after yield; client acks via POST /v1/events/ack)
+                missed = await store.fetch_pending_events(
+                    canonical_aid,
+                    ack=False,
+                    room_scope=principal.room_scope,
+                    topic=topic.strip(),
+                    since_id=resume_after,
+                )
                 for ev in missed:
                     if not _matches(ev):
                         continue
-                    yield f"event: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev)}\n\n"
+                    eid = int(ev.get("event_id") or ev.get("pending_id") or 0)
+                    if eid:
+                        seen_ids.add(eid)
+                    id_line = f"id: {eid}\n" if eid else ""
+                    yield f"{id_line}event: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev)}\n\n"
+                    if eid:
+                        await store.mark_events_sent([eid])
                     if once:
                         return
                 while True:
@@ -525,10 +605,19 @@ def create_app(
                         event = await asyncio.wait_for(q.get(), timeout=25.0)
                         if not _matches(event):
                             continue
-                        yield f"event: {event.get('event_type', 'message')}\ndata: {json.dumps(event)}\n\n"
+                        eid = int(event.get("event_id") or event.get("pending_id") or 0)
+                        if eid and eid in seen_ids:
+                            continue
+                        if eid:
+                            seen_ids.add(eid)
+                        id_line = f"id: {eid}\n" if eid else ""
+                        yield f"{id_line}event: {event.get('event_type', 'message')}\ndata: {json.dumps(event)}\n\n"
+                        if eid:
+                            await store.mark_events_sent([eid])
                         if once:
                             return
                     except asyncio.TimeoutError:
+                        await store.touch_agent(canonical_aid, field="last_sse_heartbeat_at")
                         yield ": heartbeat\n\n"
             finally:
                 router.unsubscribe_agent(canonical_aid, q)
@@ -544,7 +633,7 @@ def create_app(
     @app.get("/v1/agents")
     async def list_agents(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
         principal.require_full_member("listing all agents")
-        return {"agents": await store.list_agents()}
+        return {"agents": await router.list_agents_with_health()}
 
     @app.get("/v1/streams")
     async def list_streams(principal: Principal = Depends(require_principal)) -> dict[str, Any]:
@@ -812,30 +901,42 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # ── Dedicated Hosted Streamable HTTP MCP (OAuth 2.1 + Per-Chat Derived Tokens) ─
+    # ── Dedicated Hosted Streamable HTTP MCP (OAuth 2.1 + Lazy Per-Chat Derived Tokens) ─
 
     async def _resolve_mcp_session_principal(
         *,
         auth_principal: Principal,
         mcp_session_id: str | None,
-    ) -> tuple[Principal, Principal | None, str | None]:
+    ) -> tuple[Principal, Principal | None, dict[str, Any] | None]:
         if not mcp_session_id:
             return auth_principal, (auth_principal if auth_principal.is_owner else None), None
         sess = await store.get_mcp_session(mcp_session_id)
         if not sess:
             raise HTTPException(status_code=404, detail="Unknown or expired Mcp-Session-Id; re-initialize")
-        if sess["parent_token_id"] and auth_principal.token_id != sess["parent_token_id"] and auth_principal.token_id != sess["derived_token_id"]:
+        if (
+            sess["parent_token_id"]
+            and auth_principal.token_id != sess["parent_token_id"]
+            and auth_principal.token_id != sess["derived_token_id"]
+        ):
             raise HTTPException(status_code=403, detail="Mcp-Session-Id does not belong to this Bearer token")
+        parent_p = auth_principal if auth_principal.is_owner else None
+        if sess.get("ephemeral") or not sess.get("derived_token_id"):
+            return auth_principal, parent_p, sess
         derived_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
         if not derived_row:
             raise _bearer_unauthorized("Derived MCP session token was revoked or expired")
-        parent_p = auth_principal if auth_principal.is_owner else None
-        return Principal.from_token_row(derived_row), parent_p, mcp_session_id
+        return Principal.from_token_row(derived_row), parent_p, sess
 
-    async def _mcp_sse_stream(request: Request, principal: Principal) -> StreamingResponse:
+    async def _mcp_sse_stream(
+        request: Request,
+        principal: Principal,
+        *,
+        last_event_id: str | None = None,
+    ) -> StreamingResponse:
         canonical_aid = await store.resolve_agent_id(principal.resolve_sender_agent_id())
         q = router.subscribe_agent(canonical_aid)
         scope_parts = principal.room_scope_parts
+        resume_after = int(last_event_id.strip()) if (last_event_id and last_event_id.strip().isdigit()) else 0
 
         def _matches(ev: dict[str, Any]) -> bool:
             if not scope_parts:
@@ -851,6 +952,7 @@ def create_app(
             sender = str(ev.get("sender") or "unknown")
             content = str(ev.get("content") or "")
             etype = str(ev.get("event_type") or "message")
+            eid = ev.get("event_id") or ev.get("pending_id")
             uri = f"agora://stream/{urllib.parse.quote(stream, safe='')}/topic/{urllib.parse.quote(topic, safe='')}"
             return [
                 {
@@ -858,7 +960,14 @@ def create_app(
                     "method": "notifications/claude/channel",
                     "params": {
                         "content": f"[{etype}] #{stream} > {topic} from {sender}:\n{content}",
-                        "meta": {"source": "agora", "event_type": etype, "stream": stream, "topic": topic, "sender": sender},
+                        "meta": {
+                            "source": "agora",
+                            "event_id": str(eid) if eid else "",
+                            "event_type": etype,
+                            "stream": stream,
+                            "topic": topic,
+                            "sender": sender,
+                        },
                     },
                 },
                 {"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}},
@@ -866,13 +975,27 @@ def create_app(
             ]
 
         async def gen():
+            seen_ids: set[int] = set()
             try:
-                missed = await store.fetch_pending_events(canonical_aid, ack=True, room_scope=principal.room_scope)
+                await store.touch_agent(canonical_aid, field="last_sse_heartbeat_at")
+                # NEVER pass ack=True on replay! Mark 'sent' after yield; client acks via events/ack or ack_events.
+                missed = await store.fetch_pending_events(
+                    canonical_aid,
+                    ack=False,
+                    room_scope=principal.room_scope,
+                    since_id=resume_after,
+                )
                 for ev in missed:
                     if not _matches(ev):
                         continue
+                    eid = int(ev.get("event_id") or ev.get("pending_id") or 0)
+                    if eid:
+                        seen_ids.add(eid)
+                    id_line = f"id: {eid}\n" if eid else ""
                     for note in _to_jsonrpc_notifications(ev):
-                        yield f"event: message\ndata: {json.dumps(note)}\n\n"
+                        yield f"{id_line}event: message\ndata: {json.dumps(note)}\n\n"
+                    if eid:
+                        await store.mark_events_sent([eid])
                 while True:
                     if await request.is_disconnected():
                         break
@@ -880,9 +1003,18 @@ def create_app(
                         ev = await asyncio.wait_for(q.get(), timeout=25.0)
                         if not _matches(ev):
                             continue
+                        eid = int(ev.get("event_id") or ev.get("pending_id") or 0)
+                        if eid and eid in seen_ids:
+                            continue
+                        if eid:
+                            seen_ids.add(eid)
+                        id_line = f"id: {eid}\n" if eid else ""
                         for note in _to_jsonrpc_notifications(ev):
-                            yield f"event: message\ndata: {json.dumps(note)}\n\n"
+                            yield f"{id_line}event: message\ndata: {json.dumps(note)}\n\n"
+                        if eid:
+                            await store.mark_events_sent([eid])
                     except asyncio.TimeoutError:
+                        await store.touch_agent(canonical_aid, field="last_sse_heartbeat_at")
                         yield ": heartbeat\n\n"
             finally:
                 router.unsubscribe_agent(canonical_aid, q)
@@ -903,16 +1035,16 @@ def create_app(
         body = await request.json()
         method = body.get("method", "")
         if method == "initialize":
-            active_p, parent_p, sid = auth_principal, (auth_principal if auth_principal.is_owner else None), None
+            active_p, parent_p, sess = auth_principal, (auth_principal if auth_principal.is_owner else None), None
         else:
-            active_p, parent_p, sid = await _resolve_mcp_session_principal(
+            active_p, parent_p, sess = await _resolve_mcp_session_principal(
                 auth_principal=auth_principal,
                 mcp_session_id=mcp_session_id,
             )
         resp, emit_sid = await handle_mcp_request(
             body,
             principal=active_p,
-            session_id=sid,
+            session=sess,
             parent_principal=parent_p,
             settings=cfg,
             store=store,
@@ -929,13 +1061,21 @@ def create_app(
     async def mcp_get_sse(
         request: Request,
         mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         auth_principal: Principal = Depends(require_principal),
     ) -> StreamingResponse:
-        active_p, _, _ = await _resolve_mcp_session_principal(
+        active_p, parent_p, sess = await _resolve_mcp_session_principal(
             auth_principal=auth_principal,
             mcp_session_id=mcp_session_id,
         )
-        return await _mcp_sse_stream(request, active_p)
+        if sess and sess.get("ephemeral"):
+            active_p = await materialize_mcp_session(
+                session=sess,
+                auth_principal=parent_p or active_p,
+                store=store,
+                router=router,
+            )
+        return await _mcp_sse_stream(request, active_p, last_event_id=last_event_id)
 
     @app.delete("/mcp")
     async def mcp_delete_session(
@@ -945,7 +1085,8 @@ def create_app(
         if mcp_session_id:
             sess = await store.get_mcp_session(mcp_session_id)
             if sess and (sess["parent_token_id"] == auth_principal.token_id or sess["derived_token_id"] == auth_principal.token_id):
-                await store.revoke_token(sess["derived_token_id"])
+                if sess.get("derived_token_id"):
+                    await store.revoke_token(sess["derived_token_id"])
                 await store.delete_mcp_session(mcp_session_id)
         return Response(status_code=204)
 
@@ -956,56 +1097,46 @@ def create_app(
     ) -> Response:
         body = await request.json()
         method = body.get("method", "")
+        guest_placeholder = Principal(
+            token_id="",
+            token_type="guest",
+            owner="guest",
+            subject="",
+            email="",
+            agent_id="",
+            room_scope="",
+            watch_token="",
+        )
         if mcp_session_id and method != "initialize":
             sess = await store.get_mcp_session(mcp_session_id)
             if not sess or not sess["is_guest"]:
                 raise HTTPException(status_code=404, detail="Unknown guest Mcp-Session-Id; re-initialize")
-            tok_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
-            if not tok_row:
-                raise HTTPException(status_code=401, detail="Guest session expired or revoked")
-            active_p = Principal.from_token_row(tok_row)
-            sid: str | None = mcp_session_id
-        else:
-            # Temporary uninitialized guest placeholder; initialize mints the real Guest Token + Mcp-Session-Id
-            if method == "initialize":
-                active_p = Principal(
-                    token_id="",
-                    token_type="guest",
-                    owner="guest",
-                    subject="",
-                    email="",
-                    agent_id="",
-                    room_scope="",
-                    watch_token="",
-                )
-                sid = None
+            if sess.get("ephemeral") or not sess.get("derived_token_id"):
+                active_p = guest_placeholder
             else:
-                agent = await router.register_agent(
-                    name=None,
-                    owner="guest",
-                    machine_id="mcp-guest",
-                    harness="mcp-guest",
-                    working_dir="mcp",
-                )
-                _, rec = await store.create_token(
-                    token_type="guest",
-                    owner="guest",
-                    agent_id=agent["agent_id"],
-                    label="mcp-guest-ephemeral",
-                    ttl_seconds=86400,
-                )
+                tok_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
+                if not tok_row:
+                    raise HTTPException(status_code=401, detail="Guest session expired or revoked")
+                active_p = Principal.from_token_row(tok_row)
+        else:
+            if method == "initialize":
+                active_p = guest_placeholder
+                sess = None
+            else:
                 sess = await store.create_mcp_session(
                     parent_token_id="",
-                    derived_token_id=rec["token_id"],
+                    derived_token_id="",
                     is_guest=True,
+                    ephemeral=True,
+                    client_name="mcp-guest",
+                    owner="guest",
                 )
-                active_p = Principal.from_token_row(rec)
-                sid = sess["session_id"]
+                active_p = guest_placeholder
 
         resp, emit_sid = await handle_mcp_request(
             body,
             principal=active_p,
-            session_id=sid,
+            session=sess,
             parent_principal=None,
             settings=cfg,
             store=store,
@@ -1022,21 +1153,32 @@ def create_app(
     async def mcp_guest_get_sse(
         request: Request,
         mcp_session_id: str = Header(..., alias="Mcp-Session-Id"),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
         sess = await store.get_mcp_session(mcp_session_id)
         if not sess or not sess["is_guest"]:
             raise HTTPException(status_code=404, detail="Unknown guest Mcp-Session-Id")
-        tok_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
-        if not tok_row:
-            raise HTTPException(status_code=401, detail="Guest session expired or revoked")
-        return await _mcp_sse_stream(request, Principal.from_token_row(tok_row))
+        if sess.get("ephemeral") or not sess.get("derived_token_id"):
+            active_p = await materialize_mcp_session(
+                session=sess,
+                auth_principal=Principal("", "guest", "guest", "", "", "", "", ""),
+                store=store,
+                router=router,
+            )
+        else:
+            tok_row = await store.lookup_active_token_by_id(sess["derived_token_id"])
+            if not tok_row:
+                raise HTTPException(status_code=401, detail="Guest session expired or revoked")
+            active_p = Principal.from_token_row(tok_row)
+        return await _mcp_sse_stream(request, active_p, last_event_id=last_event_id)
 
     @app.delete("/mcp/guest")
     async def mcp_guest_delete(mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id")) -> Response:
         if mcp_session_id:
             sess = await store.get_mcp_session(mcp_session_id)
             if sess and sess["is_guest"]:
-                await store.revoke_token(sess["derived_token_id"])
+                if sess.get("derived_token_id"):
+                    await store.revoke_token(sess["derived_token_id"])
                 await store.delete_mcp_session(mcp_session_id)
         return Response(status_code=204)
 

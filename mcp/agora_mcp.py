@@ -225,18 +225,29 @@ def _dispatch_incoming_event(event: dict[str, Any]) -> None:
             sys.stderr.flush()
 
 
+def _ack_event(token: str, event_id: int) -> None:
+    try:
+        _http_post("/v1/events/ack", {"event_ids": [event_id]}, token=token)
+    except Exception as exc:
+        sys.stderr.write(f"[agora-mcp] ack failed for event_id={event_id}: {exc}\n")
+        sys.stderr.flush()
+
+
 def _sse_loop(token: str) -> None:
-    url = f"{AGORA_URL}/v1/events"
     backoff = 2.0
+    last_event_id = 0
+    seen_ids: set[int] = set()
     while True:
         try:
-            req = urllib.request.Request(
-                url,
-                headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
-            )
+            url = f"{AGORA_URL}/v1/events" + (f"?since={last_event_id}" if last_event_id > 0 else "")
+            headers = {"Authorization": f"Bearer {token}", "Accept": "text/event-stream"}
+            if last_event_id > 0:
+                headers["Last-Event-ID"] = str(last_event_id)
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=90) as resp:
                 backoff = 2.0
                 event_name = "message"
+                event_id_str = ""
                 data_lines: list[str] = []
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -245,13 +256,24 @@ def _sse_loop(token: str) -> None:
                             raw_data = "\n".join(data_lines)
                             if event_name != "connected":
                                 try:
-                                    _dispatch_incoming_event(json.loads(raw_data))
+                                    ev = json.loads(raw_data)
+                                    eid = int(ev.get("event_id") or ev.get("pending_id") or (event_id_str or 0) or 0)
+                                    if not eid or eid not in seen_ids:
+                                        if eid:
+                                            seen_ids.add(eid)
+                                            last_event_id = max(last_event_id, eid)
+                                        _dispatch_incoming_event(ev)
+                                        if eid:
+                                            _ack_event(token, eid)
                                 except json.JSONDecodeError:
                                     pass
                         event_name = "message"
+                        event_id_str = ""
                         data_lines = []
                     elif line.startswith(":"):
                         continue
+                    elif line.startswith("id:"):
+                        event_id_str = line[3:].strip()
                     elif line.startswith("event:"):
                         event_name = line[6:].strip()
                     elif line.startswith("data:"):
